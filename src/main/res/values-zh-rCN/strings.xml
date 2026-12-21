@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">相机</string>
+    <string name="qr_scanner_label">扫一扫</string>
+
+    <string name="mode_photo">拍照</string>
+    <string name="mode_video">录像</string>
+    <string name="mode_night">夜景</string>
+    <string name="mode_portrait">人像</string>
+    <string name="mode_qr">扫码</string>
+
+    <string name="status_paused">已暂停</string>
+    <string name="badge_hdr">HDR</string>
+    <string name="badge_night">夜景</string>
+    <string name="badge_portrait">人像</string>
+    <string name="countdown_cancel">轻触取消</string>
+
+    <string name="flash_off">关闭闪光灯</string>
+    <string name="flash_auto">自动闪光灯</string>
+    <string name="flash_on">开启闪光灯</string>
+    <string name="flash_torch">手电筒常亮</string>
+    <string name="timer_off">关闭倒计时</string>
+    <string name="timer_3s">3秒</string>
+    <string name="timer_10s">10秒</string>
+
+    <string name="cd_shutter">拍照</string>
+    <string name="cd_record_start">开始录像</string>
+    <string name="cd_record_stop">停止录像</string>
+    <string name="cd_record_pause">暂停录像</string>
+    <string name="cd_record_resume">继续录像</string>
+    <string name="cd_flip_camera">切换镜头</string>
+    <string name="cd_gallery">打开相册</string>
+    <string name="cd_snapshot">录像抓拍</string>
+    <string name="cd_settings">相机设置</string>
+    <string name="cd_grid">参考线开关</string>
+    <string name="cd_close">关闭</string>
+    <string name="cd_exposure">曝光补偿</string>
+
+    <string name="settings_title">相机设置</string>
+    <string name="settings_section_capture">拍摄参数</string>
+    <string name="settings_section_behavior">偏好设置</string>
+    <string name="settings_aspect_ratio">照片比例</string>
+    <string name="settings_video_quality">视频分辨率</string>
+    <string name="settings_capture_priority">拍照优先策略</string>
+    <string name="settings_priority_speed">更快快门</string>
+    <string name="settings_priority_quality">更高画质</string>
+    <string name="settings_grid">九宫格参考线</string>
+    <string name="settings_grid_desc">在取景框中显示构图辅助线</string>
+    <string name="settings_shutter_sound">快门声音</string>
+    <string name="settings_shutter_sound_desc">拍照和录像时播放提示音</string>
+    <string name="settings_mirror_selfie">前置自拍镜像</string>
+    <string name="settings_mirror_selfie_desc">保存与预览方向一致的自拍照片</string>
+    <string name="settings_save_location">保存位置信息</string>
+    <string name="settings_save_location_desc">在照片中写入地理位置信息</string>
+    <string name="settings_hdr">自动 HDR 增强</string>
+    <string name="settings_hdr_desc">支持时启用硬件 HDR 扩展</string>
+
+    <string name="qr_hint">将二维码或条形码放入框内即可自动扫描</string>
+    <string name="qr_action_open">打开</string>
+    <string name="qr_action_copy">复制</string>
+    <string name="qr_action_share">分享</string>
+    <string name="qr_action_call">拨号</string>
+    <string name="qr_action_email">发邮件</string>
+    <string name="qr_action_wifi">复制密码</string>
+    <string name="qr_copied">已复制到剪贴板</string>
+
+    <string name="review_retake">重拍</string>
+    <string name="review_confirm">使用</string>
+    <string name="review_video_ready">视频已录制</string>
+
+    <string name="permission_title">需要相机权限</string>
+    <string name="permission_desc">请授予相机和麦克风权限，以正常使用拍照、录像和扫码功能。</string>
+    <string name="permission_grant">授予权限</string>
+    <string name="permission_open_settings">前往设置</string>
+
+    <string name="error_capture_failed">拍照失败</string>
+    <string name="error_video_failed">录像失败</string>
+    <string name="error_no_gallery">未安装相册应用</string>
+    <string name="error_camera_unavailable">相机不可用</string>
+    <string name="toast_snapshot_saved">已保存抓拍照片</string>
+</resources>
