@@ -1,0 +1,112 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Camera</string>
+    <string name="qr_scanner_label">QR Scanner</string>
+
+    <string name="mode_photo">Photo</string>
+    <string name="mode_video">Video</string>
+    <string name="mode_night">Night</string>
+    <string name="mode_portrait">Portrait</string>
+    <string name="mode_qr">QR</string>
+
+    <string name="status_paused">Paused</string>
+    <string name="badge_hdr">HDR</string>
+    <string name="badge_night">Night</string>
+    <string name="badge_portrait">Portrait</string>
+    <string name="badge_ae_af_locked">AE/AF Locked</string>
+    <string name="ev_reset_cd">Reset exposure</string>
+    <string name="countdown_cancel">Tap to cancel</string>
+
+    <string name="flash_off">Flash off</string>
+    <string name="flash_auto">Flash auto</string>
+    <string name="flash_on">Flash on</string>
+    <string name="flash_torch">Torch on</string>
+    <string name="timer_off">Timer off</string>
+    <string name="timer_3s">3s</string>
+    <string name="timer_10s">10s</string>
+
+    <string name="cd_shutter">Capture</string>
+    <string name="cd_record_start">Start recording</string>
+    <string name="cd_record_stop">Stop recording</string>
+    <string name="cd_record_pause">Pause recording</string>
+    <string name="cd_record_resume">Resume recording</string>
+    <string name="cd_flip_camera">Switch camera</string>
+    <string name="cd_gallery">Open gallery</string>
+    <string name="cd_snapshot">Take video snapshot</string>
+    <string name="cd_settings">Camera settings</string>
+    <string name="cd_grid">Toggle grid lines</string>
+    <string name="cd_close">Close</string>
+    <string name="cd_exposure">Exposure</string>
+
+    <string name="settings_title">Camera Settings</string>
+    <string name="settings_section_capture">Capture</string>
+    <string name="settings_section_behavior">Preferences</string>
+    <string name="settings_aspect_ratio">Photo aspect ratio</string>
+    <string name="settings_video_quality">Video resolution</string>
+    <string name="settings_capture_priority">Capture priority</string>
+    <string name="settings_priority_speed">Faster shutter</string>
+    <string name="settings_priority_quality">Higher quality</string>
+    <string name="settings_grid">Rule of thirds grid</string>
+    <string name="settings_grid_desc">Show composition guides on viewfinder</string>
+    <string name="settings_shutter_sound">Shutter sound</string>
+    <string name="settings_shutter_sound_desc">Play audio cue on capture</string>
+    <string name="settings_mirror_selfie">Mirror front photos</string>
+    <string name="settings_mirror_selfie_desc">Save selfies as previewed</string>
+    <string name="settings_save_location">Save location</string>
+    <string name="settings_save_location_desc">Embed GPS coordinates in photos</string>
+    <string name="settings_hdr">Auto HDR</string>
+    <string name="settings_hdr_desc">Balance highlights and shadows when supported</string>
+
+    <string name="qr_hint">Point camera at a QR code or barcode</string>
+    <string name="qr_action_open">Open</string>
+    <string name="qr_action_open_app">Open app</string>
+    <string name="qr_action_copy">Copy</string>
+    <string name="qr_action_share">Share</string>
+    <string name="qr_action_call">Call</string>
+    <string name="qr_action_email">Email</string>
+    <string name="qr_action_sms">Send SMS</string>
+    <string name="qr_action_contact">Save contact</string>
+    <string name="qr_action_wifi_connect">Connect Wi-Fi</string>
+    <string name="qr_action_wifi">Copy password</string>
+    <string name="qr_pick_gallery">Scan from gallery</string>
+    <string name="qr_not_found">No QR code or barcode found</string>
+    <string name="qr_no_app">No app installed to handle this code</string>
+    <string name="qr_copied">Copied to clipboard</string>
+
+    <string name="review_retake">Retake</string>
+    <string name="review_confirm">Use</string>
+    <string name="review_video_ready">Video recorded</string>
+    <string name="review_play_video">Play video</string>
+    <string name="review_pause_video">Pause</string>
+
+    <string name="permission_title">Camera access needed</string>
+    <string name="permission_desc">Allow Avium Camera to use your camera and microphone to capture photos, record videos, and scan QR codes.</string>
+    <string name="permission_grant">Grant permission</string>
+    <string name="permission_open_settings">Open settings</string>
+
+    <string name="error_capture_failed">Capture failed</string>
+    <string name="error_video_failed">Video recording failed</string>
+    <string name="error_insufficient_storage">Storage full, recording stopped</string>
+    <string name="error_no_gallery">No gallery app installed</string>
+    <string name="error_unlock_to_view">Unlock phone to view gallery</string>
+    <string name="error_save_output_failed">Failed to save capture to destination</string>
+    <string name="error_camera_unavailable">Camera unavailable</string>
+    <string name="toast_snapshot_saved">Snapshot saved</string>
+    <string name="toast_video_muted_no_mic">Microphone permission not granted; recording muted</string>
+    <string name="settings_auto_qr">Scan QR codes in Photo mode</string>
+    <string name="settings_auto_qr_desc">Show quick action pill when a QR code is detected</string>
+    <string name="settings_video_fps">Video frame rate</string>
+    <string name="settings_video_fps_30">30 fps</string>
+    <string name="settings_video_fps_60">60 fps</string>
+    <string name="flash_screen_off">Screen flash off</string>
+    <string name="flash_screen_auto">Screen flash auto</string>
+    <string name="flash_screen_on">Screen flash on</string>
+    <string name="qr_pill_open_link">Open link</string>
+    <string name="qr_pill_wechat">WeChat</string>
+    <string name="qr_pill_alipay">Alipay</string>
+    <string name="qr_pill_open_location">Open location</string>
+    <string name="qr_pill_view_text">View code</string>
+    <string name="toast_permission_camera_settings">Camera permission permanently denied. Enable it in App Settings.</string>
+    <string name="toast_permission_mic_settings">Microphone permission permanently denied. Enable it in App Settings to record audio.</string>
+    <string name="toast_permission_location_settings">Location permission permanently denied. Enable it in App Settings.</string>
+</resources>
