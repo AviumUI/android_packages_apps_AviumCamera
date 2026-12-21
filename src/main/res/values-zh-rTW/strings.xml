@@ -1,0 +1,112 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">相機</string>
+    <string name="qr_scanner_label">掃描條碼</string>
+
+    <string name="mode_photo">拍照</string>
+    <string name="mode_video">錄影</string>
+    <string name="mode_night">夜景</string>
+    <string name="mode_portrait">人像</string>
+    <string name="mode_qr">掃碼</string>
+
+    <string name="status_paused">已暫停</string>
+    <string name="badge_hdr">HDR</string>
+    <string name="badge_night">夜景</string>
+    <string name="badge_portrait">人像</string>
+    <string name="badge_ae_af_locked">AE/AF 已鎖定</string>
+    <string name="ev_reset_cd">重設曝光補償</string>
+    <string name="countdown_cancel">輕觸取消</string>
+
+    <string name="flash_off">關閉閃光燈</string>
+    <string name="flash_auto">自動閃光燈</string>
+    <string name="flash_on">開啟閃光燈</string>
+    <string name="flash_torch">手電筒</string>
+    <string name="timer_off">關閉倒數</string>
+    <string name="timer_3s">3秒</string>
+    <string name="timer_10s">10秒</string>
+
+    <string name="cd_shutter">拍照</string>
+    <string name="cd_record_start">開始錄影</string>
+    <string name="cd_record_stop">停止錄影</string>
+    <string name="cd_record_pause">暫停錄影</string>
+    <string name="cd_record_resume">繼續錄影</string>
+    <string name="cd_flip_camera">切換鏡頭</string>
+    <string name="cd_gallery">開啟相簿</string>
+    <string name="cd_snapshot">錄影抓拍</string>
+    <string name="cd_settings">相機設定</string>
+    <string name="cd_grid">九宮格開關</string>
+    <string name="cd_close">關閉</string>
+    <string name="cd_exposure">曝光補償</string>
+
+    <string name="settings_title">相機設定</string>
+    <string name="settings_section_capture">拍攝</string>
+    <string name="settings_section_behavior">一般</string>
+    <string name="settings_aspect_ratio">相片比例</string>
+    <string name="settings_video_quality">影片清晰度</string>
+    <string name="settings_capture_priority">拍照偏好</string>
+    <string name="settings_priority_speed">抓拍優先</string>
+    <string name="settings_priority_quality">畫質優先</string>
+    <string name="settings_grid">九宮格參考線</string>
+    <string name="settings_grid_desc">取景時顯示九宮格輔助構圖</string>
+    <string name="settings_shutter_sound">快門聲音</string>
+    <string name="settings_shutter_sound_desc">拍照與錄影時播放提示音</string>
+    <string name="settings_mirror_selfie">自拍鏡像</string>
+    <string name="settings_mirror_selfie_desc">自拍成片與預覽畫面保持同向</string>
+    <string name="settings_save_location">儲存拍攝地點</string>
+    <string name="settings_save_location_desc">拍照與錄影時記錄地理位置</string>
+    <string name="settings_hdr">自動 HDR</string>
+    <string name="settings_hdr_desc">逆光與高反差場景自動優化明暗細節</string>
+
+    <string name="qr_hint">將 QR Code 或條碼對準框內即可自動掃描</string>
+    <string name="qr_action_open">開啟</string>
+    <string name="qr_action_open_app">開啟應用程式</string>
+    <string name="qr_action_copy">複製</string>
+    <string name="qr_action_share">分享</string>
+    <string name="qr_action_call">撥號</string>
+    <string name="qr_action_email">傳送郵件</string>
+    <string name="qr_action_sms">傳送簡訊</string>
+    <string name="qr_action_contact">儲存聯絡人</string>
+    <string name="qr_action_wifi_connect">連線 Wi-Fi</string>
+    <string name="qr_action_wifi">複製密碼</string>
+    <string name="qr_pick_gallery">從相簿掃碼</string>
+    <string name="qr_not_found">未辨識到 QR Code 或條碼</string>
+    <string name="qr_no_app">未安裝可開啟此內容的應用程式</string>
+    <string name="qr_copied">已複製到剪貼簿</string>
+
+    <string name="review_retake">重拍</string>
+    <string name="review_confirm">使用</string>
+    <string name="review_video_ready">影片已錄製</string>
+    <string name="review_play_video">播放影片</string>
+    <string name="review_pause_video">暫停播放</string>
+
+    <string name="permission_title">需要相機權限</string>
+    <string name="permission_desc">請授予相機與麥克風權限，以正常使用拍照、錄影與掃碼功能。</string>
+    <string name="permission_grant">授予權限</string>
+    <string name="permission_open_settings">前往設定</string>
+
+    <string name="error_capture_failed">拍照失敗</string>
+    <string name="error_video_failed">錄影失敗</string>
+    <string name="error_insufficient_storage">儲存空間不足，錄影已停止</string>
+    <string name="error_no_gallery">未安裝相簿應用程式</string>
+    <string name="error_unlock_to_view">請先解鎖手機檢視</string>
+    <string name="error_save_output_failed">儲存拍攝結果失敗</string>
+    <string name="error_camera_unavailable">相機無法使用</string>
+    <string name="toast_snapshot_saved">已儲存抓拍相片</string>
+    <string name="toast_video_muted_no_mic">未授予麥克風權限，正在靜音錄影</string>
+    <string name="settings_auto_qr">拍照模式自動辨識 QR Code</string>
+    <string name="settings_auto_qr_desc">取景框發現 QR Code 或條碼時顯示懸浮捷徑</string>
+    <string name="settings_video_fps">影片幀率</string>
+    <string name="settings_video_fps_30">30 fps</string>
+    <string name="settings_video_fps_60">60 fps</string>
+    <string name="flash_screen_off">關閉螢幕補光</string>
+    <string name="flash_screen_auto">自動螢幕補光</string>
+    <string name="flash_screen_on">開啟螢幕補光</string>
+    <string name="qr_pill_open_link">開啟連結</string>
+    <string name="qr_pill_wechat">微信</string>
+    <string name="qr_pill_alipay">支付寶</string>
+    <string name="qr_pill_open_location">檢視位置</string>
+    <string name="qr_pill_view_text">檢視內容</string>
+    <string name="toast_permission_camera_settings">相機權限已被永久拒絕，請在應用程式設定中開啟</string>
+    <string name="toast_permission_mic_settings">麥克風權限已被永久拒絕，請在應用程式設定中開啟以錄製聲音</string>
+    <string name="toast_permission_location_settings">位置權限已被永久拒絕，請在應用程式設定中開啟</string>
+</resources>
