@@ -6,6 +6,7 @@
 package org.avium.camera.ui.theme
 
 import android.os.Build
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.MotionScheme
@@ -18,6 +19,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 private val FallbackDarkColorScheme = darkColorScheme(
@@ -36,6 +38,7 @@ private val FallbackDarkColorScheme = darkColorScheme(
     background = Color(0xFF0A0B0E),
     onBackground = Color(0xFFE6E8EE),
     surface = Color(0xFF0E1015),
+    surfaceBright = Color(0xFF363A44),
     onSurface = Color(0xFFE6E8EE),
     surfaceVariant = Color(0xFF1E222B),
     onSurfaceVariant = Color(0xFFC0C6D4),
@@ -52,7 +55,13 @@ private val FallbackDarkColorScheme = darkColorScheme(
     onErrorContainer = Color(0xFFFFDAD6),
 )
 
-private val ExpressiveCameraShapes = Shapes()
+private val ExpressiveCameraShapes = Shapes(
+    extraSmall = RoundedCornerShape(4.dp),
+    small = RoundedCornerShape(12.dp),
+    medium = RoundedCornerShape(16.dp),
+    large = RoundedCornerShape(20.dp),
+    extraLarge = RoundedCornerShape(28.dp),
+)
 
 private val ExpressiveCameraTypography = Typography(
     displayLarge = TextStyle(
@@ -128,9 +137,7 @@ private val ExpressiveCameraTypography = Typography(
 fun AviumCameraTheme(content: @Composable () -> Unit) {
     val context = LocalContext.current
     val baseScheme = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        dynamicDarkColorScheme(context).copy(
-            background = Color(0xFF0A0B0E),
-        )
+        dynamicDarkColorScheme(context)
     } else {
         FallbackDarkColorScheme
     }

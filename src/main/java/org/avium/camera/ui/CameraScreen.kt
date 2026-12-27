@@ -62,6 +62,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
@@ -954,12 +955,13 @@ fun CameraScreen(
             onDismissRequest = { photoQrSheetResultState.value = null },
             sheetState = qrSheetState,
             shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
             contentColor = MaterialTheme.colorScheme.onSurface,
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
                     .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 28.dp),
                 contentAlignment = Alignment.TopCenter,
             ) {
@@ -967,6 +969,8 @@ fun CameraScreen(
                     result = activePhotoQrSheet,
                     onDismiss = { photoQrSheetResultState.value = null },
                     modifier = Modifier.widthIn(max = 520.dp),
+                    containerColor = MaterialTheme.colorScheme.surfaceBright,
+                    tonalElevation = 0.dp,
                 )
             }
         }
@@ -1359,7 +1363,7 @@ private fun RecordingTimerPill(
         color = if (isPaused) {
             MaterialTheme.colorScheme.secondaryContainer
         } else {
-            Color(0xFFB3261E)
+            MaterialTheme.colorScheme.error
         },
     ) {
         Row(
@@ -1375,7 +1379,7 @@ private fun RecordingTimerPill(
                         if (isPaused) {
                             MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.7f)
                         } else {
-                            Color.White.copy(alpha = dotAlpha)
+                            MaterialTheme.colorScheme.onError.copy(alpha = dotAlpha)
                         },
                     ),
             )
@@ -1391,7 +1395,7 @@ private fun RecordingTimerPill(
             Text(
                 text = formatDuration(durationMs),
                 style = MaterialTheme.typography.labelLarge,
-                color = if (isPaused) MaterialTheme.colorScheme.onSecondaryContainer else Color.White,
+                color = if (isPaused) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onError,
                 maxLines = 1,
                 softWrap = false,
             )
@@ -2759,6 +2763,8 @@ private fun QrResultCard(
     result: QrScanResult,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    containerColor: Color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.96f),
+    tonalElevation: Dp = 6.dp,
 ) {
     val context = LocalContext.current
     val icon: ImageVector = when (result.type) {
@@ -2792,8 +2798,8 @@ private fun QrResultCard(
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.96f),
-        tonalElevation = 6.dp,
+        color = containerColor,
+        tonalElevation = tonalElevation,
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
