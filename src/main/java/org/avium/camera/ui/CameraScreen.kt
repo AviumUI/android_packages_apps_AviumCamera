@@ -14,6 +14,9 @@ import android.net.wifi.WifiNetworkSuggestion
 import android.provider.ContactsContract
 import android.provider.Settings
 import android.view.Surface
+import android.view.TextureView
+import androidx.compose.ui.layout.LayoutCoordinates
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedContent
@@ -25,6 +28,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -137,7 +141,10 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.BlurredEdgeTreatment
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.CornerRadius
@@ -177,6 +184,7 @@ import org.avium.camera.engine.CameraMode
 import org.avium.camera.engine.CameraUiState
 import org.avium.camera.engine.FlashOption
 import org.avium.camera.engine.LaunchPurpose
+import org.avium.camera.engine.LensTransitionSnapshot
 import org.avium.camera.engine.MediaThumbnail
 import org.avium.camera.engine.QrContentType
 import org.avium.camera.engine.QrScanResult
@@ -296,130 +304,238 @@ fun CameraScreen(
             val showFlash = showShutterFlashState.value
             val paneHaptic = LocalHapticFeedback.current
 
-            Box(
-                modifier = boxModifier
-                    .clip(RoundedCornerShape(if (compactOverlay) 22.dp else 28.dp))
-                    .background(Color.Black),
+            BoxWithConstraints(
+                modifier = boxModifier,
                 contentAlignment = Alignment.Center,
             ) {
-                BoxWithConstraints(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    val isLandscapeBox = this@BoxWithConstraints.maxWidth > this@BoxWithConstraints.maxHeight
-                    val targetAspect: Float? = when {
-                        currentState.mode == CameraMode.QR -> null
-                        currentState.mode == CameraMode.VIDEO -> if (isLandscapeBox) 16f / 9f else 9f / 16f
-                        currentState.aspectRatio == AspectRatioOption.RATIO_16_9 ->
-                            if (isLandscapeBox) 16f / 9f else 9f / 16f
-                        else -> if (isLandscapeBox) 4f / 3f else 3f / 4f
-                    }
-                    val frameModifier = if (targetAspect != null) {
-                        val containerAspect = if (this@BoxWithConstraints.maxHeight > 0.dp) {
-                            this@BoxWithConstraints.maxWidth / this@BoxWithConstraints.maxHeight
-                        } else {
-                            1f
-                        }
-                        Modifier.aspectRatio(
-                            ratio = targetAspect,
-                            matchHeightConstraintsFirst = targetAspect < containerAspect,
-                        )
+                val isLandscapeBox = this@BoxWithConstraints.maxWidth > this@BoxWithConstraints.maxHeight
+                val targetAspect: Float? = when {
+                    currentState.mode == CameraMode.QR -> null
+                    currentState.mode == CameraMode.VIDEO -> if (isLandscapeBox) 16f / 9f else 9f / 16f
+                    currentState.aspectRatio == AspectRatioOption.RATIO_16_9 ->
+                        if (isLandscapeBox) 16f / 9f else 9f / 16f
+                    else -> if (isLandscapeBox) 4f / 3f else 3f / 4f
+                }
+                val frameModifier = if (targetAspect != null) {
+                    val containerAspect = if (this@BoxWithConstraints.maxHeight > 0.dp) {
+                        this@BoxWithConstraints.maxWidth / this@BoxWithConstraints.maxHeight
                     } else {
-                        Modifier.fillMaxSize()
+                        1f
                     }
+                    Modifier.aspectRatio(
+                        ratio = targetAspect,
+                        matchHeightConstraintsFirst = targetAspect < containerAspect,
+                    )
+                } else {
+                    Modifier.fillMaxSize()
+                }
+
+                Box(
+                    modifier = frameModifier
+                        .clip(RoundedCornerShape(if (compactOverlay) 22.dp else 28.dp))
+                        .background(Color.Black),
+                ) {
+                    val showCompanion = currentState.isCompanionPreviewActive
 
                     Box(
-                        modifier = frameModifier
-                            .clip(RoundedCornerShape(if (compactOverlay) 16.dp else 22.dp))
-                            .background(Color.Black),
-                    ) {
-                        AndroidView(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .pointerInput(Unit) {
-                                    awaitEachGesture {
-                                        awaitFirstDown(requireUnconsumed = false)
-                                        var gestureZoom = engine.uiState.value.zoomRatio
-                                        var zoomStarted = false
-                                        do {
-                                            val event = awaitPointerEvent()
-                                            if (event.changes.count { it.pressed } >= 2) {
-                                                val zoomChange = event.calculateZoom()
-                                                if (zoomChange != 1f && zoomChange.isFinite()) {
-                                                    if (!zoomStarted) {
-                                                        gestureZoom = engine.uiState.value.zoomRatio
-                                                        zoomStarted = true
-                                                    }
-                                                    val st = engine.uiState.value
-                                                    gestureZoom = (gestureZoom * zoomChange).coerceIn(
-                                                        st.minZoomRatio,
-                                                        st.maxZoomRatio,
-                                                    )
-                                                    engine.setZoomRatio(gestureZoom)
-                                                    event.changes.forEach {
-                                                        if (it.positionChanged()) it.consume()
-                                                    }
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(Unit) {
+                                awaitEachGesture {
+                                    awaitFirstDown(requireUnconsumed = false)
+                                    var gestureZoom = engine.uiState.value.zoomRatio
+                                    var zoomStarted = false
+                                    do {
+                                        val event = awaitPointerEvent()
+                                        if (event.changes.count { it.pressed } >= 2) {
+                                            val zoomChange = event.calculateZoom()
+                                            if (zoomChange != 1f && zoomChange.isFinite()) {
+                                                if (!zoomStarted) {
+                                                    gestureZoom = engine.uiState.value.zoomRatio
+                                                    zoomStarted = true
+                                                }
+                                                val st = engine.uiState.value
+                                                gestureZoom = (gestureZoom * zoomChange).coerceIn(
+                                                    st.minZoomRatio,
+                                                    st.maxZoomRatio,
+                                                )
+                                                engine.setZoomRatio(gestureZoom)
+                                                event.changes.forEach {
+                                                    if (it.positionChanged()) it.consume()
                                                 }
                                             }
-                                        } while (event.changes.any { it.pressed })
-                                    }
+                                        }
+                                    } while (event.changes.any { it.pressed })
                                 }
-                                .pointerInput(Unit) {
-                                    detectTapGestures(
-                                        onTap = { offset ->
-                                            focusPointState.value = offset
-                                            engine.focusAt(offset.x, offset.y)
-                                        },
-                                        onLongPress = { offset ->
-                                            paneHaptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            focusPointState.value = offset
-                                            engine.lockAeAfAt(offset.x, offset.y)
-                                        },
-                                    )
-                                },
+                            }
+                            .pointerInput(Unit) {
+                                detectTapGestures(
+                                    onTap = { offset ->
+                                        focusPointState.value = offset
+                                        engine.focusAt(offset.x, offset.y)
+                                    },
+                                    onLongPress = { offset ->
+                                        paneHaptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        focusPointState.value = offset
+                                        engine.lockAeAfAt(offset.x, offset.y)
+                                    },
+                                )
+                            },
+                    ) {
+                        // Single native FrameLayout hosting both PreviewView (COMPATIBLE TextureView)
+                        // and preloaded companion TextureView. Both stay VISIBLE at alpha=1f at rest
+                        // so HWUI keeps both SurfaceTexture BufferQueues draining at full 30fps, while
+                        // lens handoff uses a 45ms pure-GPU RenderNode alpha crossfade + translationZ
+                        // swap with zero Compose zIndex/layout passes.
+                        AndroidView(
+                            modifier = Modifier.fillMaxSize(),
                             factory = { ctx ->
-                                PreviewView(ctx).apply {
-                                    implementationMode = PreviewView.ImplementationMode.PERFORMANCE
-                                    scaleType = if (currentState.mode == CameraMode.QR) {
-                                        PreviewView.ScaleType.FILL_CENTER
-                                    } else {
-                                        PreviewView.ScaleType.FIT_CENTER
-                                    }
-                                }.also { pv ->
-                                    engine.attachAndBind(lifecycleOwner, pv)
+                                val companionTv = TextureView(ctx)
+                                val primaryPv = PreviewView(ctx).apply {
+                                    implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                                    scaleType = PreviewView.ScaleType.FILL_CENTER
+                                }
+                                companionTv.translationZ = 0f
+                                companionTv.alpha = 1f
+                                primaryPv.translationZ = 1f
+                                primaryPv.alpha = 1f
+                                FrameLayout(ctx).apply {
+                                    addView(
+                                        companionTv,
+                                        FrameLayout.LayoutParams(
+                                            FrameLayout.LayoutParams.MATCH_PARENT,
+                                            FrameLayout.LayoutParams.MATCH_PARENT,
+                                        ),
+                                    )
+                                    addView(
+                                        primaryPv,
+                                        FrameLayout.LayoutParams(
+                                            FrameLayout.LayoutParams.MATCH_PARENT,
+                                            FrameLayout.LayoutParams.MATCH_PARENT,
+                                        ),
+                                    )
+                                    tag = false
+                                    engine.attachCompanionTextureView(companionTv)
+                                    engine.attachAndBind(lifecycleOwner, primaryPv)
                                 }
                             },
-                            update = { pv ->
-                                val desiredScale = if (currentState.mode == CameraMode.QR) {
-                                    PreviewView.ScaleType.FILL_CENTER
-                                } else {
-                                    PreviewView.ScaleType.FIT_CENTER
-                                }
-                                if (pv.scaleType != desiredScale) {
-                                    pv.scaleType = desiredScale
+                            update = { host ->
+                                val prevShowing = (host.tag as? Boolean) ?: false
+                                if (prevShowing != showCompanion && host.childCount >= 2) {
+                                    host.tag = showCompanion
+                                    val companionTv = host.getChildAt(0)
+                                    val primaryPv = host.getChildAt(1)
+                                    companionTv.animate().cancel()
+                                    primaryPv.animate().cancel()
+                                    if (showCompanion) {
+                                        // Reveal ultrawide underneath by fading primary out over 45ms on GPU,
+                                        // then swap translationZ and restore primary alpha=1f so its BufferQueue
+                                        // keeps draining smoothly in the background.
+                                        companionTv.alpha = 1f
+                                        companionTv.translationZ = 0f
+                                        primaryPv.translationZ = 1f
+                                        primaryPv.animate()
+                                            .alpha(0f)
+                                            .setDuration(55L)
+                                            .withEndAction {
+                                                if ((host.tag as? Boolean) == true) {
+                                                    primaryPv.translationZ = 0f
+                                                    companionTv.translationZ = 1f
+                                                    primaryPv.alpha = 1f
+                                                }
+                                            }
+                                            .start()
+                                    } else {
+                                        // Reveal primary underneath by fading ultrawide out over 45ms on GPU,
+                                        // then swap translationZ and restore ultrawide alpha=1f.
+                                        primaryPv.alpha = 1f
+                                        primaryPv.translationZ = 0f
+                                        companionTv.translationZ = 1f
+                                        companionTv.animate()
+                                            .alpha(0f)
+                                            .setDuration(55L)
+                                            .withEndAction {
+                                                if ((host.tag as? Boolean) == false) {
+                                                    companionTv.translationZ = 0f
+                                                    primaryPv.translationZ = 1f
+                                                    companionTv.alpha = 1f
+                                                }
+                                            }
+                                            .start()
+                                    }
                                 }
                             },
                         )
+                    }
 
-                        if (currentState.showGrid && currentState.mode != CameraMode.QR) {
-                            RuleOfThirdsGrid(modifier = Modifier.fillMaxSize())
-                        }
-
-                        currentFocus?.let { pt ->
-                            FocusRingIndicator(
-                                point = pt,
-                                isLocked = currentState.isAeAfLocked,
+                    var lastTransitionSnapshot by remember { mutableStateOf<LensTransitionSnapshot?>(null) }
+                    val activeSnapshot = currentState.lensTransitionSnapshot
+                    if (activeSnapshot != null) {
+                        lastTransitionSnapshot = activeSnapshot
+                    }
+                    val isHoldingSnapshot = activeSnapshot != null
+                    val snapshotAlpha by animateFloatAsState(
+                        targetValue = if (isHoldingSnapshot) 1f else 0f,
+                        animationSpec = if (isHoldingSnapshot) snap() else tween(durationMillis = 175),
+                        finishedListener = {
+                            if (!isHoldingSnapshot) {
+                                lastTransitionSnapshot = null
+                            }
+                        },
+                        label = "lens_transition_alpha",
+                    )
+                    val snapshotBlur by animateDpAsState(
+                        targetValue = if (isHoldingSnapshot) 14.dp else 0.dp,
+                        animationSpec = tween(durationMillis = if (isHoldingSnapshot) 140 else 160),
+                        label = "lens_transition_blur",
+                    )
+                    val snapshotScale by animateFloatAsState(
+                        targetValue = when {
+                            !isHoldingSnapshot -> 1.0f
+                            lastTransitionSnapshot?.isZoomingOut == true -> 1.0f
+                            else -> 1.10f
+                        },
+                        animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
+                        label = "lens_transition_scale",
+                    )
+                    lastTransitionSnapshot?.let { snapShot ->
+                        if (snapshotAlpha > 0.01f) {
+                            Image(
+                                bitmap = snapShot.bitmap.asImageBitmap(),
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer {
+                                        alpha = snapshotAlpha
+                                        scaleX = snapshotScale
+                                        scaleY = snapshotScale
+                                    }
+                                    .blur(
+                                        radius = snapshotBlur.coerceAtLeast(0.dp),
+                                        edgeTreatment = BlurredEdgeTreatment.Rectangle,
+                                    ),
                             )
                         }
                     }
-                }
+
+                    if (currentState.showGrid && currentState.mode != CameraMode.QR) {
+                        RuleOfThirdsGrid(modifier = Modifier.fillMaxSize())
+                    }
+
+                    currentFocus?.let { pt ->
+                        FocusRingIndicator(
+                            point = pt,
+                            isLocked = currentState.isAeAfLocked,
+                        )
+                    }
 
                 if (currentState.mode == CameraMode.QR) {
                     QrReticleOverlay(modifier = Modifier.fillMaxSize())
                 }
 
                 androidx.compose.animation.AnimatedVisibility(
-                    visible = !currentState.isCameraReady,
+                    visible = !currentState.isCameraReady && !currentState.isSwitchingLens,
                     enter = fadeIn(tween(durationMillis = 180, delayMillis = 140)),
                     exit = fadeOut(tween(durationMillis = 150)),
                     modifier = Modifier.align(Alignment.Center),
@@ -762,10 +878,12 @@ fun CameraScreen(
                                     presets = currentState.zoomPresets,
                                     resetKey = Pair(currentState.mode, currentState.isFrontCamera),
                                     onSelectZoom = engine::setZoomRatio,
+                                    onAnimateZoom = engine::animateZoomTo,
                                 )
                             }
                         }
                     }
+                }
                 }
             }
         }
@@ -1429,19 +1547,22 @@ private fun ZoomControlBar(
     presets: List<ZoomPreset>,
     resetKey: Any,
     onSelectZoom: (Float) -> Unit,
+    onAnimateZoom: (Float) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
-    val motionScheme = MaterialTheme.motionScheme
     var isSliderExpanded by remember { mutableStateOf(false) }
     var isActivelyScrubbing by remember { mutableStateOf(false) }
     var interactionTick by remember { mutableIntStateOf(0) }
     var lastDetentPresetIdx by remember { mutableIntStateOf(-1) }
+    var barCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
 
     val latestZoom by rememberUpdatedState(currentZoom)
     val latestExpanded by rememberUpdatedState(isSliderExpanded)
     val latestOnSelectZoom by rememberUpdatedState(onSelectZoom)
+    val latestOnAnimateZoom by rememberUpdatedState(onAnimateZoom)
+    val latestPresets by rememberUpdatedState(presets)
     val canExpandSlider = maxZoom > minZoom + 0.05f
 
     LaunchedEffect(resetKey) {
@@ -1458,7 +1579,7 @@ private fun ZoomControlBar(
 
     fun applyZoomWithDetent(targetZoom: Float) {
         latestOnSelectZoom(targetZoom)
-        val hitIdx = presets.indexOfFirst { abs(it.ratio - targetZoom) <= 0.045f * it.ratio.coerceAtLeast(1f) }
+        val hitIdx = latestPresets.indexOfFirst { abs(it.ratio - targetZoom) <= 0.045f * it.ratio.coerceAtLeast(1f) }
         if (hitIdx >= 0 && hitIdx != lastDetentPresetIdx) {
             lastDetentPresetIdx = hitIdx
             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -1467,74 +1588,82 @@ private fun ZoomControlBar(
         }
     }
 
+    fun toRootX(localPos: Offset): Float {
+        val c = barCoords
+        return if (c != null && c.isAttached) c.localToRoot(localPos).x else localPos.x
+    }
+
     val sweepDistancePx = with(density) { 240.dp.toPx() }
 
     Box(
-        modifier = modifier.pointerInput(minZoom, maxZoom, presets, canExpandSlider) {
-            if (!canExpandSlider) return@pointerInput
-            val touchSlop = viewConfiguration.touchSlop
-            awaitEachGesture {
-                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                if (latestExpanded) return@awaitEachGesture
+        modifier = modifier
+            .onGloballyPositioned { barCoords = it }
+            .pointerInput(minZoom, maxZoom, canExpandSlider) {
+                if (!canExpandSlider) return@pointerInput
+                val touchSlop = viewConfiguration.touchSlop
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    if (latestExpanded) return@awaitEachGesture
 
-                val startX = down.position.x
-                val startProgress = zoomToLogProgress(latestZoom, minZoom, maxZoom)
-                var scrubOriginX = startX
-                var enteredScrub = false
-                val deadline = System.currentTimeMillis() + 300L
+                    // Track in screen/root X coordinates so expanding the pill bar into the wider
+                    // ContinuousZoomRuler never shifts the drag origin or yanks zoom back above 1.0x.
+                    val startRootX = toRootX(down.position)
+                    val startProgress = zoomToLogProgress(latestZoom, minZoom, maxZoom)
+                    var scrubOriginRootX = startRootX
+                    var enteredScrub = false
+                    val deadline = System.currentTimeMillis() + 300L
 
-                while (!enteredScrub) {
-                    val remaining = (deadline - System.currentTimeMillis()).coerceAtLeast(1L)
-                    val ev = withTimeoutOrNull(remaining) {
-                        awaitPointerEvent(PointerEventPass.Initial)
+                    while (!enteredScrub) {
+                        val remaining = (deadline - System.currentTimeMillis()).coerceAtLeast(1L)
+                        val ev = withTimeoutOrNull(remaining) {
+                            awaitPointerEvent(PointerEventPass.Initial)
+                        }
+                        if (ev == null) {
+                            enteredScrub = true
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            isSliderExpanded = true
+                            isActivelyScrubbing = true
+                            break
+                        }
+                        val change = ev.changes.firstOrNull { it.id == down.id } ?: ev.changes.firstOrNull()
+                        if (change == null || !change.pressed) {
+                            return@awaitEachGesture
+                        }
+                        val curRootX = toRootX(change.position)
+                        val dx = curRootX - startRootX
+                        if (abs(dx) > touchSlop) {
+                            enteredScrub = true
+                            scrubOriginRootX = startRootX
+                            isSliderExpanded = true
+                            isActivelyScrubbing = true
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            change.consume()
+                            val deltaProg = (curRootX - scrubOriginRootX) / sweepDistancePx
+                            applyZoomWithDetent(logProgressToZoom(startProgress + deltaProg, minZoom, maxZoom))
+                        }
                     }
-                    if (ev == null) {
-                        enteredScrub = true
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        isSliderExpanded = true
-                        isActivelyScrubbing = true
-                        break
-                    }
-                    val change = ev.changes.firstOrNull { it.id == down.id } ?: ev.changes.firstOrNull()
-                    if (change == null || !change.pressed) {
-                        return@awaitEachGesture
-                    }
-                    val dx = change.position.x - startX
-                    if (abs(dx) > touchSlop) {
-                        enteredScrub = true
-                        scrubOriginX = startX
-                        isSliderExpanded = true
-                        isActivelyScrubbing = true
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        change.consume()
-                        val deltaProg = (change.position.x - scrubOriginX) / sweepDistancePx
+
+                    while (true) {
+                        val ev = awaitPointerEvent(PointerEventPass.Initial)
+                        val change = ev.changes.firstOrNull { it.id == down.id } ?: ev.changes.firstOrNull()
+                        ev.changes.forEach { it.consume() }
+                        if (change == null || !ev.changes.any { it.pressed }) {
+                            break
+                        }
+                        val deltaProg = (toRootX(change.position) - scrubOriginRootX) / sweepDistancePx
                         applyZoomWithDetent(logProgressToZoom(startProgress + deltaProg, minZoom, maxZoom))
                     }
+                    isActivelyScrubbing = false
+                    interactionTick += 1
                 }
-
-                while (true) {
-                    val ev = awaitPointerEvent(PointerEventPass.Initial)
-                    val change = ev.changes.firstOrNull { it.id == down.id } ?: ev.changes.firstOrNull()
-                    ev.changes.forEach { it.consume() }
-                    if (change == null || !ev.changes.any { it.pressed }) {
-                        break
-                    }
-                    val deltaProg = (change.position.x - scrubOriginX) / sweepDistancePx
-                    applyZoomWithDetent(logProgressToZoom(startProgress + deltaProg, minZoom, maxZoom))
-                }
-                isActivelyScrubbing = false
-                interactionTick += 1
-            }
-        },
+            },
         contentAlignment = Alignment.BottomCenter,
     ) {
         AnimatedContent(
             targetState = isSliderExpanded && canExpandSlider,
             transitionSpec = {
-                (fadeIn(tween(150)) + scaleIn(
-                    initialScale = 0.92f,
-                    animationSpec = motionScheme.fastSpatialSpec(),
-                )) togetherWith (fadeOut(tween(120)) + scaleOut(targetScale = 0.92f)) using SizeTransform(clip = false)
+                (fadeIn(tween(90)) togetherWith fadeOut(tween(70))) using
+                    SizeTransform(clip = false) { _, _ -> snap() }
             },
             label = "zoomControlMode",
         ) { expanded ->
@@ -1553,7 +1682,7 @@ private fun ZoomControlBar(
                     },
                     onPresetSelected = { ratio ->
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        latestOnSelectZoom(ratio)
+                        latestOnAnimateZoom(ratio)
                         interactionTick += 1
                     },
                 )
@@ -1563,7 +1692,7 @@ private fun ZoomControlBar(
                     presets = presets,
                     canExpandSlider = canExpandSlider,
                     onSelectZoom = { ratio ->
-                        latestOnSelectZoom(ratio)
+                        latestOnAnimateZoom(ratio)
                     },
                     onExpandSlider = {
                         isSliderExpanded = true

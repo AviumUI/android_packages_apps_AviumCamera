@@ -10,6 +10,7 @@ import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -25,8 +26,14 @@ import android.util.Log
 import android.util.Range
 import android.util.Size
 import android.view.Surface
+import android.view.TextureView
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraInfo
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraInfo
@@ -82,6 +89,11 @@ import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import android.animation.ValueAnimator
+import android.os.SystemClock
+import android.view.animation.PathInterpolator
+import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -162,17 +174,270 @@ class CameraEngine(
     private var activeRecording: Recording? = null
     private var pendingVideoTempFile: File? = null
 
+    private data class PhysicalLensEntry(
+        val cameraId: String,
+        val selector: CameraSelector,
+        val equivalentRatio: Float,
+        val exactRatio: Float,
+        val nativeMinZoom: Float,
+        val nativeMaxZoom: Float,
+    )
+
+    private data class FacingLensPlan(
+        val logicalCameraId: String? = null,
+        val logicalSelector: CameraSelector? = null,
+        val mainPhysicalCameraId: String? = null,
+        val mainPhysicalSelector: CameraSelector? = null,
+        val discreteLenses: List<PhysicalLensEntry> = emptyList(),
+    )
+
     private var currentLifecycleOwner: LifecycleOwner? = null
     private var currentPhysicalZoomRatios: List<Float> = emptyList()
+    private var backLensPlan: FacingLensPlan = FacingLensPlan()
+    private var frontLensPlan: FacingLensPlan = FacingLensPlan()
+    private var isUsingDiscreteLenses: Boolean = false
+    private var activeDiscreteLenses: List<PhysicalLensEntry> = emptyList()
+    private var activeDiscreteLens: PhysicalLensEntry? = null
+    private data class CachedCameraCaps(
+        val nightSupported: Boolean,
+        val portraitSupported: Boolean,
+        val hdrSupported: Boolean,
+        val is60FpsSupported: Boolean,
+        val supportedVideoQualities: List<VideoQualityOption>,
+    )
+
+    private val cameraCapsCache = HashMap<String, CachedCameraCaps>()
+    private var activeDiscreteCameraId: String? = null
+    private var pendingDiscreteNativeZoom: Float? = null
+    private var companionLensEntry: PhysicalLensEntry? = null
+    private var concurrentPrewarmUnsupported: Boolean = false
+    private var companionPreloadJob: Job? = null
+    private var pendingCompanionTargetZoom: Float? = null
+    private var visualHandoffJob: Job? = null
+    private var pendingVisualCompanionTarget: Boolean? = null
+    private var logicalCompanionActive: Boolean = false
+    private var lastAppliedMainNativeZoom: Float = Float.NaN
+    private var lastAppliedCompanionNativeZoom: Float = Float.NaN
+    @Volatile
+    private var actualMainNativeZoom: Float = 1.0f
+    @Volatile
+    private var actualCompanionNativeZoom: Float = 1.0f
+    private var pendingMainZoomToSend: Float = Float.NaN
+    private var lastSentMainZoomMs: Long = 0L
+    private var mainZoomFlushJob: Job? = null
+    private val mainSessionCaptureCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult,
+        ) {
+            val z = result.get(CaptureResult.CONTROL_ZOOM_RATIO)
+            if (z != null && z.isFinite()) {
+                actualMainNativeZoom = z
+                if (pendingVisualCompanionTarget == true && z <= MAIN_HANDOFF_READY_ZOOM) {
+                    scope.launch { completeVisualHandoffIfTarget(true) }
+                }
+            }
+        }
+    }
+    private var lastUserZoomSetTimeMs: Long = 0L
+    private var zoomAnimator: ValueAnimator? = null
+    private var lastPresetCacheKey: Triple<Float, Float, List<Float>>? = null
+    private var lastPresetCacheValue: List<ZoomPreset> = emptyList()
+    private var pendingStartVideoAfterRebind: Boolean = false
+    private val companionController: CompanionCameraController = CompanionCameraController(
+        context = context,
+        onFirstFrameReady = { readyCamId ->
+            scope.launch {
+                val lens = companionLensEntry
+                val pendingZoom = pendingCompanionTargetZoom
+                if (lens != null && lens.cameraId == readyCamId && pendingZoom != null) {
+                    pendingCompanionTargetZoom = null
+                    val nativeTarget = (pendingZoom / lens.exactRatio)
+                        .coerceIn(lens.nativeMinZoom, lens.nativeMaxZoom)
+                    companionController.setNativeZoom(nativeTarget)
+                    companionController.setForegroundActive(true)
+                    logicalCompanionActive = true
+                    cancelVisualHandoff()
+                    _uiState.update {
+                        it.copy(
+                            zoomRatio = pendingZoom,
+                            isCompanionPreviewActive = true,
+                        )
+                    }
+                }
+            }
+        },
+        onReportedZoomRatio = { uwNativeZoom ->
+            actualCompanionNativeZoom = uwNativeZoom
+            val compLens = companionLensEntry
+            if (pendingVisualCompanionTarget == false && compLens != null) {
+                val virtualZ = uwNativeZoom * compLens.exactRatio
+                if (virtualZ >= COMPANION_HANDOFF_READY_VIRTUAL_ZOOM) {
+                    scope.launch { completeVisualHandoffIfTarget(false) }
+                }
+            }
+        },
+        onConcurrentUnavailable = { failedCamId ->
+            scope.launch {
+                Log.w(TAG, "Concurrent preload unavailable for cameraId=$failedCamId; falling back to sequential switch")
+                concurrentPrewarmUnsupported = true
+                val pendingZoom = pendingCompanionTargetZoom
+                pendingCompanionTargetZoom = null
+                cancelVisualHandoff()
+                logicalCompanionActive = false
+                if (_uiState.value.isCompanionPreviewActive) {
+                    _uiState.update { it.copy(isCompanionPreviewActive = false) }
+                }
+                if (pendingZoom != null) {
+                    setZoomRatio(pendingZoom)
+                }
+            }
+        },
+    )
+    private var smoothRebindJob: Job? = null
+    private var lensTransitionWatchdogJob: Job? = null
+    private var lensTransitionToken: Long = 0L
+    private var awaitingStreamResumeForToken: Long = 0L
+    private var sawStreamIdleDuringTransition: Boolean = false
+    private var observedStreamStateLiveData: LiveData<PreviewView.StreamState>? = null
+    private val streamStateObserver = Observer<PreviewView.StreamState> { streamState ->
+        val pendingToken = awaitingStreamResumeForToken
+        if (pendingToken == 0L) return@Observer
+        when (streamState) {
+            PreviewView.StreamState.IDLE -> {
+                sawStreamIdleDuringTransition = true
+            }
+            PreviewView.StreamState.STREAMING -> {
+                if (sawStreamIdleDuringTransition && _uiState.value.isCameraReady) {
+                    finishLensTransitionAfterFirstFrame(pendingToken)
+                }
+            }
+        }
+    }
     private var observedZoomLiveData: LiveData<ZoomState>? = null
-    private val zoomObserver = Observer<ZoomState> { zs ->
+    private fun computeDiscreteZoomWindow(
+        activeLens: PhysicalLensEntry,
+        lenses: List<PhysicalLensEntry>,
+        nativeMin: Float,
+        nativeMax: Float,
+        lockToActiveLens: Boolean,
+    ): Triple<Float, Float, List<Float>> {
+        return if (lockToActiveLens) {
+            val minZ = (activeLens.exactRatio * nativeMin).coerceAtLeast(0.1f)
+            val maxZ = (activeLens.exactRatio * nativeMax).coerceAtLeast(minZ)
+            val ratios = listOf(activeLens.exactRatio)
+            Triple(minZ, maxZ, ratios)
+        } else {
+            val minZ = lenses.first().exactRatio
+            val maxZ = lenses.maxOf { it.exactRatio * it.nativeMaxZoom }
+                .coerceAtLeast(activeLens.exactRatio * nativeMax)
+            Triple(minZ, maxZ, lenses.map { it.exactRatio })
+        }
+    }
+
+    private fun refreshDiscreteZoomWindow(lockToActiveLens: Boolean) {
+        if (!isUsingDiscreteLenses) return
+        val activeLens = activeDiscreteLens ?: return
+        val lenses = activeDiscreteLenses
+        if (lenses.isEmpty()) return
+        val zs = boundCamera?.cameraInfo?.zoomState?.value
+        val nativeMin = zs?.minZoomRatio ?: activeLens.nativeMinZoom
+        val nativeMax = zs?.maxZoomRatio ?: activeLens.nativeMaxZoom
+        val nativeZoom = zs?.zoomRatio ?: 1f
+        val (minZ, maxZ, ratios) = computeDiscreteZoomWindow(
+            activeLens = activeLens,
+            lenses = lenses,
+            nativeMin = nativeMin,
+            nativeMax = nativeMax,
+            lockToActiveLens = lockToActiveLens,
+        )
+        val clamped = (nativeZoom * activeLens.equivalentRatio).coerceIn(minZ, maxZ)
         _uiState.update {
             it.copy(
-                zoomRatio = zs.zoomRatio,
-                minZoomRatio = zs.minZoomRatio,
-                maxZoomRatio = zs.maxZoomRatio,
-                zoomPresets = buildZoomPresets(zs.minZoomRatio, zs.maxZoomRatio, currentPhysicalZoomRatios),
+                zoomRatio = clamped,
+                minZoomRatio = minZ,
+                maxZoomRatio = maxZ,
+                zoomPresets = buildZoomPresets(minZ, maxZ, ratios),
             )
+        }
+    }
+
+    private fun getCachedZoomPresets(minZ: Float, maxZ: Float, ratios: List<Float>): List<ZoomPreset> {
+        val key = Triple(minZ, maxZ, ratios)
+        if (lastPresetCacheKey == key && lastPresetCacheValue.isNotEmpty()) {
+            return lastPresetCacheValue
+        }
+        val built = buildZoomPresets(minZ, maxZ, ratios)
+        lastPresetCacheKey = key
+        lastPresetCacheValue = built
+        return built
+    }
+
+    private fun cancelZoomAnimation() {
+        zoomAnimator?.let { anim ->
+            if (anim.isRunning) anim.cancel()
+        }
+        zoomAnimator = null
+    }
+
+    private val zoomObserver = Observer<ZoomState> { zs ->
+        val recentlyDrivenByUser = zoomAnimator?.isRunning == true ||
+            (SystemClock.uptimeMillis() - lastUserZoomSetTimeMs) < 420L
+        if (isUsingDiscreteLenses) {
+            val activeLens = activeDiscreteLens
+            val lenses = activeDiscreteLenses
+            if (activeLens != null && lenses.isNotEmpty()) {
+                if (logicalCompanionActive || _uiState.value.isCompanionPreviewActive || pendingCompanionTargetZoom != null) {
+                    return@Observer
+                }
+                val lockToActive = _uiState.value.recordingState != RecordingState.IDLE || activeRecording != null
+                val (virtualMin, virtualMax, ratios) = computeDiscreteZoomWindow(
+                    activeLens = activeLens,
+                    lenses = lenses,
+                    nativeMin = zs.minZoomRatio,
+                    nativeMax = zs.maxZoomRatio,
+                    lockToActiveLens = lockToActive,
+                )
+                val presets = getCachedZoomPresets(virtualMin, virtualMax, ratios)
+                val virtualZoom = (zs.zoomRatio * activeLens.exactRatio).coerceIn(virtualMin, virtualMax)
+                _uiState.update { st ->
+                    val nextZoom = if (recentlyDrivenByUser) st.zoomRatio else virtualZoom
+                    if (st.zoomRatio == nextZoom &&
+                        st.minZoomRatio == virtualMin &&
+                        st.maxZoomRatio == virtualMax &&
+                        st.zoomPresets === presets
+                    ) {
+                        st
+                    } else {
+                        st.copy(
+                            zoomRatio = nextZoom,
+                            minZoomRatio = virtualMin,
+                            maxZoomRatio = virtualMax,
+                            zoomPresets = presets,
+                        )
+                    }
+                }
+                return@Observer
+            }
+        }
+        val presets = getCachedZoomPresets(zs.minZoomRatio, zs.maxZoomRatio, currentPhysicalZoomRatios)
+        _uiState.update { st ->
+            val nextZoom = if (recentlyDrivenByUser) st.zoomRatio else zs.zoomRatio
+            if (st.zoomRatio == nextZoom &&
+                st.minZoomRatio == zs.minZoomRatio &&
+                st.maxZoomRatio == zs.maxZoomRatio &&
+                st.zoomPresets === presets
+            ) {
+                st
+            } else {
+                st.copy(
+                    zoomRatio = nextZoom,
+                    minZoomRatio = zs.minZoomRatio,
+                    maxZoomRatio = zs.maxZoomRatio,
+                    zoomPresets = presets,
+                )
+            }
         }
     }
     private var currentPreviewView: PreviewView? = null
@@ -220,12 +485,280 @@ class CameraEngine(
     )
 
     fun attachAndBind(lifecycleOwner: LifecycleOwner, previewView: PreviewView) {
+        observedStreamStateLiveData?.removeObserver(streamStateObserver)
         currentLifecycleOwner = lifecycleOwner
         currentPreviewView = previewView
+        observedStreamStateLiveData = previewView.previewStreamState
+        previewView.previewStreamState.observe(lifecycleOwner, streamStateObserver)
         scope.launch {
             ensureInitialized()
             rebindCamera()
             refreshGalleryThumbnail()
+        }
+    }
+
+    fun attachCompanionTextureView(textureView: TextureView) {
+        companionController.attachTextureView(textureView)
+    }
+
+    private fun cancelVisualHandoff() {
+        visualHandoffJob?.cancel()
+        visualHandoffJob = null
+        pendingVisualCompanionTarget = null
+        companionController.setReportZoomResults(false)
+    }
+
+    private fun completeVisualHandoffIfTarget(showCompanion: Boolean) {
+        if (pendingVisualCompanionTarget != showCompanion) return
+        visualHandoffJob?.cancel()
+        visualHandoffJob = null
+        pendingVisualCompanionTarget = null
+        companionController.setReportZoomResults(false)
+        _uiState.update {
+            if (it.isCompanionPreviewActive == showCompanion) it
+            else it.copy(isCompanionPreviewActive = showCompanion)
+        }
+    }
+
+    /**
+     * Gates the visual layer crossfade on the outgoing camera's REAL CaptureResult.CONTROL_ZOOM_RATIO
+     * reaching the ~1.0x boundary (with a short safety timeout fallback).
+     */
+    private fun scheduleVisualCompanionState(showCompanion: Boolean, immediate: Boolean = false) {
+        logicalCompanionActive = showCompanion
+        if (immediate) {
+            cancelVisualHandoff()
+            if (_uiState.value.isCompanionPreviewActive != showCompanion) {
+                _uiState.update { it.copy(isCompanionPreviewActive = showCompanion) }
+            }
+            return
+        }
+        if (_uiState.value.isCompanionPreviewActive == showCompanion) {
+            cancelVisualHandoff()
+            return
+        }
+        if (pendingVisualCompanionTarget == showCompanion && visualHandoffJob?.isActive == true) {
+            return
+        }
+        visualHandoffJob?.cancel()
+        pendingVisualCompanionTarget = showCompanion
+        companionController.setReportZoomResults(!showCompanion)
+
+        val compLens = companionLensEntry
+        val alreadyAtBoundary = if (showCompanion) {
+            actualMainNativeZoom <= MAIN_HANDOFF_READY_ZOOM
+        } else {
+            val reportedUw = companionController.getLastReportedNativeZoom()
+            !reportedUw.isNaN() &&
+                ((compLens?.exactRatio ?: 0.664f) * reportedUw) >= COMPANION_HANDOFF_READY_VIRTUAL_ZOOM
+        }
+
+        visualHandoffJob = scope.launch {
+            if (alreadyAtBoundary) {
+                delay(COMPANION_HANDOFF_NEAR_BOUNDARY_DELAY_MS)
+                completeVisualHandoffIfTarget(showCompanion)
+            } else {
+                delay(COMPANION_HANDOFF_WATCHDOG_MS)
+                completeVisualHandoffIfTarget(showCompanion)
+            }
+        }
+    }
+
+    /**
+     * Coalesces 120Hz CameraX setZoomRatio calls strictly by ~30fps frame cadence (28ms) without
+     * blocking on CameraX's ListenableFuture (which waits ~150-200ms for CaptureResult completion).
+     * Keeps CameraX's executor queue completely empty while streaming smooth 30fps zoom updates.
+     */
+    private fun submitMainNativeZoom(camera: Camera, targetNative: Float, force: Boolean = false) {
+        if (!force && !lastAppliedMainNativeZoom.isNaN() &&
+            abs(lastAppliedMainNativeZoom - targetNative) < 0.001f
+        ) {
+            return
+        }
+        lastAppliedMainNativeZoom = targetNative
+        val now = SystemClock.uptimeMillis()
+        val elapsed = now - lastSentMainZoomMs
+        if (!force && elapsed < MAIN_ZOOM_MIN_INTERVAL_MS) {
+            pendingMainZoomToSend = targetNative
+            if (mainZoomFlushJob?.isActive != true) {
+                val waitMs = (MAIN_ZOOM_MIN_INTERVAL_MS - elapsed).coerceAtLeast(1L)
+                mainZoomFlushJob = scope.launch {
+                    delay(waitMs)
+                    val next = pendingMainZoomToSend
+                    val cam = boundCamera
+                    if (!next.isNaN() && cam === camera) {
+                        pendingMainZoomToSend = Float.NaN
+                        lastSentMainZoomMs = SystemClock.uptimeMillis()
+                        cam.cameraControl.setZoomRatio(next)
+                    }
+                }
+            }
+            return
+        }
+        pendingMainZoomToSend = Float.NaN
+        mainZoomFlushJob?.cancel()
+        lastSentMainZoomMs = now
+        camera.cameraControl.setZoomRatio(targetNative)
+    }
+
+    private fun stopCompanionPreview(blocking: Boolean = false) {
+        cancelVisualHandoff()
+        logicalCompanionActive = false
+        companionPreloadJob?.cancel()
+        companionPreloadJob = null
+        pendingCompanionTargetZoom = null
+        companionLensEntry = null
+        lastAppliedCompanionNativeZoom = Float.NaN
+        if (_uiState.value.isCompanionPreviewActive) {
+            _uiState.update { it.copy(isCompanionPreviewActive = false) }
+        }
+        if (blocking) {
+            companionController.stopBlocking()
+        } else {
+            companionController.stop()
+        }
+    }
+
+    private fun scheduleCompanionPreload(
+        uwLens: PhysicalLensEntry,
+        aspectRatio: AspectRatioOption,
+        delayMs: Long = 120L,
+    ) {
+        if (concurrentPrewarmUnsupported) return
+        companionLensEntry = uwLens
+        companionPreloadJob?.cancel()
+        companionPreloadJob = scope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            val st = _uiState.value
+            if (concurrentPrewarmUnsupported ||
+                st.isFrontCamera ||
+                st.recordingState != RecordingState.IDLE ||
+                activeRecording != null ||
+                (st.mode != CameraMode.PHOTO && st.mode != CameraMode.VIDEO)
+            ) {
+                return@launch
+            }
+            val effectiveAspect = if (st.mode == CameraMode.VIDEO) AspectRatioOption.RATIO_16_9 else aspectRatio
+            // Pre-park companion ultrawide at exact 1.0x equivalent FOV so the very first downward
+            // crossing from 1.0x displays an already FOV-matched 30fps frame with zero jump.
+            val initialUwZoom = if (st.isCompanionPreviewActive) {
+                (st.zoomRatio / uwLens.exactRatio).coerceIn(uwLens.nativeMinZoom, uwLens.nativeMaxZoom)
+            } else {
+                (1.0f / uwLens.exactRatio).coerceIn(uwLens.nativeMinZoom, uwLens.nativeMaxZoom)
+            }
+            lastAppliedCompanionNativeZoom = initialUwZoom
+            companionController.startPreload(
+                cameraId = uwLens.cameraId,
+                aspectRatio = effectiveAspect,
+                initialZoom = initialUwZoom,
+                foreground = st.isCompanionPreviewActive,
+            )
+        }
+    }
+
+    private fun captureTransitionBitmap(previewView: PreviewView): Bitmap? {
+        return runCatching {
+            val raw = previewView.bitmap ?: return null
+            if (raw.width <= 0 || raw.height <= 0) {
+                raw.recycle()
+                return null
+            }
+            val targetW = (raw.width / 3).coerceIn(160, 420)
+            val targetH = (raw.height * targetW / raw.width).coerceAtLeast(160)
+            val scaled = Bitmap.createScaledBitmap(raw, targetW, targetH, true)
+            if (scaled !== raw) {
+                raw.recycle()
+            }
+            scaled
+        }.getOrNull()
+    }
+
+    private fun finishLensTransitionAfterFirstFrame(token: Long) {
+        if (awaitingStreamResumeForToken != token) return
+        awaitingStreamResumeForToken = 0L
+        sawStreamIdleDuringTransition = false
+        lensTransitionWatchdogJob?.cancel()
+        lensTransitionWatchdogJob = null
+        scope.launch {
+            // Give SurfaceView one vsync to composite the first new camera frame underneath
+            delay(24L)
+            if (lensTransitionToken == token) {
+                _uiState.update {
+                    it.copy(
+                        isSwitchingLens = false,
+                        lensTransitionSnapshot = null,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun clearLensTransitionImmediately() {
+        smoothRebindJob?.cancel()
+        smoothRebindJob = null
+        lensTransitionWatchdogJob?.cancel()
+        lensTransitionWatchdogJob = null
+        awaitingStreamResumeForToken = 0L
+        sawStreamIdleDuringTransition = false
+        if (_uiState.value.isSwitchingLens || _uiState.value.lensTransitionSnapshot != null) {
+            _uiState.update {
+                it.copy(
+                    isSwitchingLens = false,
+                    lensTransitionSnapshot = null,
+                )
+            }
+        }
+    }
+
+    private fun requestSmoothRebind(isZoomingOut: Boolean, keepZoomUiResponsive: Boolean = true) {
+        val previewView = currentPreviewView
+        if (previewView == null || cameraProvider == null || currentLifecycleOwner == null) {
+            rebindCamera()
+            return
+        }
+        val token = ++lensTransitionToken
+        smoothRebindJob?.cancel()
+        lensTransitionWatchdogJob?.cancel()
+        awaitingStreamResumeForToken = token
+        sawStreamIdleDuringTransition = false
+
+        // Reuse existing snapshot if already mid-transition during rapid taps
+        val snapshotBitmap = _uiState.value.lensTransitionSnapshot?.bitmap ?: captureTransitionBitmap(previewView)
+        if (snapshotBitmap != null) {
+            _uiState.update {
+                it.copy(
+                    isSwitchingLens = true,
+                    lensTransitionSnapshot = LensTransitionSnapshot(
+                        bitmap = snapshotBitmap,
+                        isZoomingOut = isZoomingOut,
+                        token = token,
+                    ),
+                )
+            }
+        } else {
+            _uiState.update { it.copy(isSwitchingLens = true) }
+        }
+
+        // Wait one UI frame so the blurred freeze overlay is composited on screen before unbindAll()
+        smoothRebindJob = scope.launch {
+            delay(16L)
+            if (lensTransitionToken != token) return@launch
+            rebindCamera(isLensSwitch = true)
+            if (lensTransitionToken != token) return@launch
+
+            // Fallback watchdog in case StreamState does not cycle through IDLE on some HALs
+            lensTransitionWatchdogJob = scope.launch {
+                val waitMs = if (sawStreamIdleDuringTransition) 520L else 260L
+                delay(waitMs)
+                if (awaitingStreamResumeForToken == token) {
+                    finishLensTransitionAfterFirstFrame(token)
+                }
+            }
+            if (sawStreamIdleDuringTransition &&
+                previewView.previewStreamState.value == PreviewView.StreamState.STREAMING
+            ) {
+                finishLensTransitionAfterFirstFrame(token)
+            }
         }
     }
 
@@ -283,6 +816,8 @@ class CameraEngine(
             )
         }
         dismissPhotoQrHint(suppressSameCode = false)
+        activeDiscreteCameraId = null
+        pendingDiscreteNativeZoom = null
 
         if (currentLifecycleOwner != null && currentPreviewView != null && cameraProvider != null) {
             rebindCamera()
@@ -348,12 +883,231 @@ class CameraEngine(
                 ExtensionsManager.getInstanceAsync(context, provider).await()
             }.getOrNull() ?: return@launch
             extensionsManager = mgr
+            cameraCapsCache.clear()
             refreshExtensionCapabilities(provider, mgr)
         }
     }
 
-    private fun resolveBaseSelector(provider: ProcessCameraProvider, state: CameraUiState): CameraSelector {
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun selectorForCameraId(cameraId: String, lensFacing: Int? = null): CameraSelector {
+        val builder = CameraSelector.Builder()
+        if (lensFacing != null) {
+            builder.requireLensFacing(lensFacing)
+        }
+        return builder.addCameraFilter { infos ->
+            val matched = infos.filter { info ->
+                runCatching { Camera2CameraInfo.from(info).cameraId == cameraId }.getOrDefault(false)
+            }
+            matched.ifEmpty { infos.take(1) }
+        }.build()
+    }
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun buildFacingLensPlan(provider: ProcessCameraProvider, lensFacing: Int): FacingLensPlan {
+        data class CameraCandidate(
+            val cameraId: String,
+            val info: CameraInfo,
+            val isLogical: Boolean,
+            val minZoom: Float,
+            val maxZoom: Float,
+            val fovFactor: Float?,
+            val pixelCount: Long,
+            val physicalCount: Int,
+            val hasFlash: Boolean,
+            val isAutofocus: Boolean,
+        )
+
+        val candidates = provider.availableCameraInfos.mapNotNull { info ->
+            if (info.lensFacing != lensFacing) return@mapNotNull null
+            val cam2 = runCatching { Camera2CameraInfo.from(info) }.getOrNull() ?: return@mapNotNull null
+            val camId = cam2.cameraId
+            val caps = runCatching {
+                cam2.getCameraCharacteristic(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+            }.getOrNull()
+            if (caps != null) {
+                val backwardCompat = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE)
+                val isMonochrome = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MONOCHROME)
+                val isDepthOnly = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_DEPTH_OUTPUT) && !backwardCompat
+                if (!backwardCompat || isMonochrome || isDepthOnly) return@mapNotNull null
+            }
+
+            val isLogicalCap = caps?.contains(
+                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA
+            ) == true
+            val physCount = runCatching { info.physicalCameraInfos.size }.getOrDefault(0)
+            val isLogical = isLogicalCap || physCount > 1
+
+            val zoomRange = runCatching {
+                cam2.getCameraCharacteristic(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+            }.getOrNull()
+            val zs = info.zoomState.value
+            val minZoom = (zoomRange?.lower ?: zs?.minZoomRatio ?: 1f)
+                .takeIf { it.isFinite() && it > 0.05f } ?: 1f
+            val maxZoom = (zoomRange?.upper ?: zs?.maxZoomRatio ?: 1f)
+                .takeIf { it.isFinite() && it >= minZoom } ?: minZoom
+
+            val focal = runCatching {
+                cam2.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                    ?.firstOrNull()
+            }.getOrNull()?.takeIf { it.isFinite() && it > 0f }
+            val sensorW = runCatching {
+                cam2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width
+            }.getOrNull()?.takeIf { it.isFinite() && it > 0f }
+            val fovFactor = if (focal != null && sensorW != null) focal / sensorW else null
+
+            val pixelSize = runCatching {
+                cam2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+            }.getOrNull()
+            val pixelCount = if (pixelSize != null) {
+                pixelSize.width.toLong() * pixelSize.height.toLong()
+            } else {
+                0L
+            }
+            val minFocusDist = runCatching {
+                cam2.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
+            }.getOrNull() ?: 0f
+
+            CameraCandidate(
+                cameraId = camId,
+                info = info,
+                isLogical = isLogical,
+                minZoom = minZoom,
+                maxZoom = maxZoom,
+                fovFactor = fovFactor,
+                pixelCount = pixelCount,
+                physicalCount = physCount,
+                hasFlash = info.hasFlashUnit(),
+                isAutofocus = minFocusDist > 0f,
+            )
+        }
+
+        if (candidates.isEmpty()) return FacingLensPlan()
+
+        val defaultCam = candidates.first()
+        val mainPhysical = if (!defaultCam.isLogical) {
+            defaultCam
+        } else {
+            candidates.firstOrNull { !it.isLogical && it.fovFactor != null && defaultCam.fovFactor != null && abs(it.fovFactor - defaultCam.fovFactor) < 0.1f }
+                ?: candidates.firstOrNull { !it.isLogical }
+                ?: defaultCam
+        }
+
+        // Only trust a logical multi-camera when it is the primary default camera (e.g. camera "0"
+        // on Pixel/standard AOSP multi-cam HALs). Vendor auxiliary logical IDs (such as QTI/OEM SAT
+        // combo cameras at ID >= 2) often require proprietary session parameters and crash standard
+        // Camera2/CameraX sessions; on those devices we switch between discrete physical lenses instead.
+        val bestLogical = defaultCam.takeIf { it.isLogical && it.minZoom < 0.95f }
+
+        // Build discrete physical lenses list for devices without a wide logical camera (or fallback)
+        val baseFov = mainPhysical.fovFactor
+        val minAcceptablePixels = if (mainPhysical.pixelCount >= 4_000_000L) {
+            4_000_000L
+        } else {
+            (mainPhysical.pixelCount / 4L).coerceAtLeast(1_000_000L)
+        }
+        val discreteCandidates = mutableListOf<Pair<PhysicalLensEntry, Long>>()
+        discreteCandidates.add(
+            PhysicalLensEntry(
+                cameraId = mainPhysical.cameraId,
+                selector = selectorForCameraId(mainPhysical.cameraId, lensFacing),
+                equivalentRatio = 1.0f,
+                exactRatio = 1.0f,
+                nativeMinZoom = mainPhysical.minZoom.coerceAtLeast(0.1f),
+                nativeMaxZoom = mainPhysical.maxZoom.coerceAtLeast(1.0f),
+            ) to mainPhysical.pixelCount
+        )
+
+        if (baseFov != null && baseFov > 0f) {
+            for (cand in candidates) {
+                if (cand.cameraId == mainPhysical.cameraId || cand.isLogical) continue
+                val fov = cand.fovFactor ?: continue
+                if (cand.pixelCount > 0L && cand.pixelCount < minAcceptablePixels) continue
+                val rawRatio = fov / baseFov
+                if (!rawRatio.isFinite()) continue
+                val isUltrawide = rawRatio in 0.25f..0.85f
+                val isTelephoto = rawRatio in 1.65f..15.0f
+                if (!isUltrawide && !isTelephoto) continue
+                val roundedRatio = ((rawRatio * 10f).roundToInt() / 10f).coerceIn(0.3f, 15.0f)
+                discreteCandidates.add(
+                    PhysicalLensEntry(
+                        cameraId = cand.cameraId,
+                        selector = selectorForCameraId(cand.cameraId, lensFacing),
+                        equivalentRatio = roundedRatio,
+                        exactRatio = rawRatio.coerceIn(0.25f, 15.0f),
+                        nativeMinZoom = cand.minZoom.coerceAtLeast(0.1f),
+                        nativeMaxZoom = cand.maxZoom.coerceAtLeast(1.0f),
+                    ) to cand.pixelCount
+                )
+            }
+        }
+
+        // Deduplicate discrete lenses with very similar focal ratios, keeping higher resolution
+        val dedupedDiscrete = mutableListOf<Pair<PhysicalLensEntry, Long>>()
+        for (pair in discreteCandidates.sortedWith(compareBy<Pair<PhysicalLensEntry, Long>> { it.first.equivalentRatio }.thenByDescending { it.second })) {
+            val existingIdx = dedupedDiscrete.indexOfFirst { abs(it.first.equivalentRatio - pair.first.equivalentRatio) < 0.18f }
+            if (existingIdx < 0) {
+                dedupedDiscrete.add(pair)
+            } else if (pair.first.cameraId == mainPhysical.cameraId ||
+                (dedupedDiscrete[existingIdx].first.cameraId != mainPhysical.cameraId && pair.second > dedupedDiscrete[existingIdx].second)
+            ) {
+                dedupedDiscrete[existingIdx] = pair
+            }
+        }
+
+        val finalDiscrete = dedupedDiscrete.map { it.first }.sortedBy { it.equivalentRatio }
+        Log.d(
+            TAG,
+            "LensPlan facing=$lensFacing logical=${bestLogical?.cameraId} " +
+                "logicalRange=${bestLogical?.let { "${it.minZoom}..${it.maxZoom}" }} " +
+                "mainPhys=${mainPhysical.cameraId} " +
+                "discrete=${finalDiscrete.joinToString { "${it.cameraId}@${it.equivalentRatio}x" }}"
+        )
+
+        return FacingLensPlan(
+            logicalCameraId = bestLogical?.cameraId,
+            logicalSelector = bestLogical?.let { selectorForCameraId(it.cameraId, lensFacing) },
+            mainPhysicalCameraId = mainPhysical.cameraId,
+            mainPhysicalSelector = selectorForCameraId(mainPhysical.cameraId, lensFacing),
+            discreteLenses = finalDiscrete,
+        )
+    }
+
+    private fun activePlanFor(state: CameraUiState): FacingLensPlan {
         return when {
+            state.isFrontCamera && state.hasFrontCamera -> frontLensPlan
+            !state.isFrontCamera && state.hasBackCamera -> backLensPlan
+            state.hasBackCamera -> backLensPlan
+            state.hasFrontCamera -> frontLensPlan
+            else -> FacingLensPlan()
+        }
+    }
+
+    private fun resolveBaseSelector(
+        provider: ProcessCameraProvider,
+        state: CameraUiState,
+        preferDiscreteCameraId: String? = null,
+    ): CameraSelector {
+        val plan = activePlanFor(state)
+        if (state.mode == CameraMode.QR) {
+            return plan.mainPhysicalSelector
+                ?: plan.logicalSelector
+                ?: CameraSelector.DEFAULT_BACK_CAMERA
+        }
+        if (preferDiscreteCameraId != null) {
+            val matched = plan.discreteLenses.firstOrNull { it.cameraId == preferDiscreteCameraId }
+            if (matched != null) return matched.selector
+        }
+        if (plan.logicalSelector != null) {
+            return plan.logicalSelector
+        }
+        if (plan.discreteLenses.size > 1) {
+            val chosen = plan.discreteLenses.firstOrNull { it.cameraId == activeDiscreteCameraId }
+                ?: plan.discreteLenses.firstOrNull { abs(it.equivalentRatio - 1.0f) < 0.05f }
+                ?: plan.discreteLenses.first()
+            return chosen.selector
+        }
+        return when {
+            plan.mainPhysicalSelector != null -> plan.mainPhysicalSelector
             state.isFrontCamera && state.hasFrontCamera -> CameraSelector.DEFAULT_FRONT_CAMERA
             !state.isFrontCamera && state.hasBackCamera -> CameraSelector.DEFAULT_BACK_CAMERA
             state.hasBackCamera -> CameraSelector.DEFAULT_BACK_CAMERA
@@ -410,6 +1164,8 @@ class CameraEngine(
     private fun updateAvailableCameras(provider: ProcessCameraProvider) {
         val hasBack = runCatching { provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) }.getOrDefault(false)
         val hasFront = runCatching { provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) }.getOrDefault(false)
+        backLensPlan = if (hasBack) buildFacingLensPlan(provider, CameraSelector.LENS_FACING_BACK) else FacingLensPlan()
+        frontLensPlan = if (hasFront) buildFacingLensPlan(provider, CameraSelector.LENS_FACING_FRONT) else FacingLensPlan()
         _uiState.update { state ->
             val useFront = when {
                 state.mode == CameraMode.QR && hasBack -> false
@@ -458,6 +1214,8 @@ class CameraEngine(
         if (resSelector != null) {
             previewBuilder.setResolutionSelector(resSelector)
         }
+        @Suppress("OPT_IN_USAGE")
+        Camera2Interop.Extender(previewBuilder).setSessionCaptureCallback(mainSessionCaptureCallback)
         val preview = previewBuilder.build().apply {
             surfaceProvider = previewView.surfaceProvider
         }
@@ -657,10 +1415,35 @@ class CameraEngine(
     }
 
     @OptIn(ExperimentalCamera2Interop::class)
-    private fun rebindCamera() {
+    private fun rebindCamera(isLensSwitch: Boolean = false) {
+        cancelZoomAnimation()
+        cancelVisualHandoff()
+        logicalCompanionActive = false
+        lastAppliedMainNativeZoom = Float.NaN
+        actualMainNativeZoom = 1.0f
+        pendingMainZoomToSend = Float.NaN
+        mainZoomFlushJob?.cancel()
+        mainZoomFlushJob = null
         val provider = cameraProvider ?: return
         val lifecycleOwner = currentLifecycleOwner ?: return
         val previewView = currentPreviewView ?: return
+
+        if (!isLensSwitch) {
+            clearLensTransitionImmediately()
+        }
+        val stateBeforeStop = _uiState.value
+        val planBeforeStop = activePlanFor(stateBeforeStop)
+        val mainId = planBeforeStop.mainPhysicalCameraId
+        val targetDiscreteId = activeDiscreteCameraId ?: mainId
+        val keepCompanionAlive = !concurrentPrewarmUnsupported &&
+            !stateBeforeStop.isFrontCamera &&
+            (stateBeforeStop.mode == CameraMode.PHOTO || stateBeforeStop.mode == CameraMode.VIDEO) &&
+            targetDiscreteId == mainId &&
+            companionLensEntry != null &&
+            companionController.isOpenOrOpeningFor(companionLensEntry!!.cameraId)
+        if (!keepCompanionAlive) {
+            stopCompanionPreview(blocking = true)
+        }
 
         observedZoomLiveData?.removeObserver(zoomObserver)
         observedZoomLiveData = null
@@ -673,19 +1456,40 @@ class CameraEngine(
         imageCaptureUseCase = null
         videoCaptureUseCase = null
         imageAnalysisUseCase = null
-        _uiState.update { it.copy(isCameraReady = false, isAeAfLocked = false) }
+        _uiState.update {
+            it.copy(
+                isCameraReady = false,
+                isSwitchingLens = isLensSwitch,
+                isAeAfLocked = false,
+            )
+        }
 
         val state = _uiState.value
-        val baseSelector = resolveBaseSelector(provider, state)
+        val plan = activePlanFor(state)
+        val wantsDiscrete = state.mode != CameraMode.QR &&
+            plan.logicalSelector == null &&
+            plan.discreteLenses.size > 1
+        val baseSelector = resolveBaseSelector(
+            provider,
+            state,
+            preferDiscreteCameraId = if (wantsDiscrete) activeDiscreteCameraId else null,
+        )
+        val fallbackPhysicalSelector = plan.mainPhysicalSelector
 
+        val targetCamId = runCatching {
+            baseSelector.filter(provider.availableCameraInfos).firstOrNull()?.let {
+                Camera2CameraInfo.from(it).cameraId
+            }
+        }.getOrNull()
+        val cachedBeforeBind = targetCamId?.let { cameraCapsCache[it] }
         val extMgr = extensionsManager
-        val nightSupported = runCatching {
+        val nightSupported = cachedBeforeBind?.nightSupported ?: runCatching {
             extMgr?.isExtensionAvailable(baseSelector, ExtensionMode.NIGHT) == true
         }.getOrDefault(false)
-        val portraitSupported = runCatching {
+        val portraitSupported = cachedBeforeBind?.portraitSupported ?: runCatching {
             extMgr?.isExtensionAvailable(baseSelector, ExtensionMode.BOKEH) == true
         }.getOrDefault(false)
-        val hdrSupported = runCatching {
+        val hdrSupported = cachedBeforeBind?.hdrSupported ?: runCatching {
             extMgr?.isExtensionAvailable(baseSelector, ExtensionMode.HDR) == true
         }.getOrDefault(false)
 
@@ -739,6 +1543,10 @@ class CameraEngine(
                 add(Triple(baseSelector, fallbackMode, true))
             }
             add(Triple(baseSelector, fallbackMode, false))
+            if (fallbackPhysicalSelector != null && fallbackPhysicalSelector != baseSelector) {
+                add(Triple(fallbackPhysicalSelector, fallbackMode, true))
+                add(Triple(fallbackPhysicalSelector, fallbackMode, false))
+            }
         }
 
         var bindResult: BindResult? = null
@@ -768,6 +1576,7 @@ class CameraEngine(
         }
         val resolvedBind = bindResult ?: run {
             Log.e(TAG, "Failed to bind camera use cases for mode=$effectiveMode", lastError)
+            clearLensTransitionImmediately()
             provider.unbindAll()
             _events.tryEmit(CameraEvent.ToastMessage(R.string.error_camera_unavailable))
             return
@@ -781,10 +1590,8 @@ class CameraEngine(
         imageAnalysisUseCase = resolvedBind.imageAnalysis
 
         val info = camera.cameraInfo
-        runCatching {
-            val camId = Camera2CameraInfo.from(info).cameraId
-            Log.d(TAG, "Bound camera id=$camId mode=$effectiveMode ext=$activeExtLabel")
-        }
+        val boundCamId = runCatching { Camera2CameraInfo.from(info).cameraId }.getOrNull()
+        Log.d(TAG, "Bound camera id=$boundCamId mode=$effectiveMode ext=$activeExtLabel")
 
         val hasFlash = info.hasFlashUnit()
         val syncedFlash = if (!hasFlash && effectiveFlash == FlashOption.TORCH) {
@@ -801,11 +1608,52 @@ class CameraEngine(
         camera.cameraControl.enableTorch(shouldTorch)
 
         val zoomState = info.zoomState.value
-        val minZoom = zoomState?.minZoomRatio ?: 1f
-        val maxZoom = zoomState?.maxZoomRatio ?: 1f
-        currentPhysicalZoomRatios = detectPhysicalZoomRatios(info)
+        val nativeMinZoom = zoomState?.minZoomRatio ?: 1f
+        val nativeMaxZoom = zoomState?.maxZoomRatio ?: 1f
+        val nativeZoom = zoomState?.zoomRatio ?: 1f
+
+        val matchedDiscrete = if (effectiveMode != CameraMode.QR &&
+            plan.discreteLenses.size > 1 &&
+            nativeMinZoom >= 0.95f &&
+            boundCamId != null
+        ) {
+            plan.discreteLenses.firstOrNull { it.cameraId == boundCamId }
+        } else {
+            null
+        }
+
+        val initialZoomRatio: Float
+        val minZoom: Float
+        val maxZoom: Float
+        if (matchedDiscrete != null) {
+            isUsingDiscreteLenses = true
+            activeDiscreteLenses = plan.discreteLenses
+            activeDiscreteLens = matchedDiscrete
+            activeDiscreteCameraId = matchedDiscrete.cameraId
+            val targetNative = pendingDiscreteNativeZoom?.coerceIn(nativeMinZoom, nativeMaxZoom)
+            pendingDiscreteNativeZoom = null
+            if (targetNative != null && abs(targetNative - nativeZoom) > 0.01f) {
+                camera.cameraControl.setZoomRatio(targetNative)
+            }
+            val effectiveNative = targetNative ?: nativeZoom
+            minZoom = plan.discreteLenses.first().exactRatio
+            maxZoom = plan.discreteLenses.maxOf { it.exactRatio * it.nativeMaxZoom }
+                .coerceAtLeast(matchedDiscrete.exactRatio * nativeMaxZoom)
+            initialZoomRatio = (effectiveNative * matchedDiscrete.exactRatio).coerceIn(minZoom, maxZoom)
+            currentPhysicalZoomRatios = plan.discreteLenses.map { it.exactRatio }
+        } else {
+            isUsingDiscreteLenses = false
+            activeDiscreteLenses = emptyList()
+            activeDiscreteLens = null
+            pendingDiscreteNativeZoom = null
+            minZoom = nativeMinZoom
+            maxZoom = nativeMaxZoom
+            initialZoomRatio = nativeZoom
+            currentPhysicalZoomRatios = detectPhysicalZoomRatios(info)
+        }
         val presets = buildZoomPresets(minZoom, maxZoom, currentPhysicalZoomRatios)
-        val is60FpsSupported = supports60Fps(info)
+        val cachedAfterBind = boundCamId?.let { cameraCapsCache[it] }
+        val is60FpsSupported = cachedAfterBind?.is60FpsSupported ?: supports60Fps(info)
         val effectiveVideoFps = when {
             !is60FpsSupported -> 30
             effectiveMode == CameraMode.VIDEO -> resolvedBind.boundVideoFps
@@ -826,12 +1674,23 @@ class CameraEngine(
             camera.cameraControl.setExposureCompensationIndex(0)
         }
 
-        val rawSupportedQualities = runCatching {
-            Recorder.getVideoCapabilities(info).getSupportedQualities(DynamicRange.SDR)
-        }.getOrNull().orEmpty()
-        val supportedQualities = VideoQualityOption.entries.filter { opt ->
-            rawSupportedQualities.contains(opt.cameraQuality)
-        }.ifEmpty { listOf(VideoQualityOption.HD, VideoQualityOption.FHD) }
+        val supportedQualities = cachedAfterBind?.supportedVideoQualities ?: run {
+            val rawSupportedQualities = runCatching {
+                Recorder.getVideoCapabilities(info).getSupportedQualities(DynamicRange.SDR)
+            }.getOrNull().orEmpty()
+            VideoQualityOption.entries.filter { opt ->
+                rawSupportedQualities.contains(opt.cameraQuality)
+            }.ifEmpty { listOf(VideoQualityOption.HD, VideoQualityOption.FHD) }
+        }
+        if (boundCamId != null && cachedAfterBind == null) {
+            cameraCapsCache[boundCamId] = CachedCameraCaps(
+                nightSupported = nightSupported,
+                portraitSupported = portraitSupported,
+                hdrSupported = hdrSupported,
+                is60FpsSupported = is60FpsSupported,
+                supportedVideoQualities = supportedQualities,
+            )
+        }
 
         val effectiveVideoQuality = if (state.videoQuality in supportedQualities) {
             state.videoQuality
@@ -857,7 +1716,7 @@ class CameraEngine(
                 isPortraitSupported = portraitSupported,
                 isHdrSupported = hdrSupported,
                 activeExtensionLabel = activeExtLabel,
-                zoomRatio = zoomState?.zoomRatio ?: 1f,
+                zoomRatio = initialZoomRatio,
                 minZoomRatio = minZoom,
                 maxZoomRatio = maxZoom,
                 zoomPresets = presets,
@@ -877,6 +1736,37 @@ class CameraEngine(
         updateLightSensorMonitoring()
         observedZoomLiveData = info.zoomState
         info.zoomState.observe(lifecycleOwner, zoomObserver)
+
+        // Preload ultrawide companion camera in background for 0ms continuous zoom handoff
+        val uwCandidate = if (isUsingDiscreteLenses &&
+            !state.isFrontCamera &&
+            (effectiveMode == CameraMode.PHOTO || effectiveMode == CameraMode.VIDEO) &&
+            boundCamId == plan.mainPhysicalCameraId &&
+            !pendingStartVideoAfterRebind
+        ) {
+            plan.discreteLenses.firstOrNull { it.cameraId != boundCamId && it.exactRatio < 0.95f }
+        } else {
+            null
+        }
+        if (uwCandidate != null && !concurrentPrewarmUnsupported) {
+            scheduleCompanionPreload(
+                uwLens = uwCandidate,
+                aspectRatio = state.aspectRatio,
+                delayMs = if (companionController.isReadyFor(uwCandidate.cameraId)) 0L else 120L,
+            )
+        } else if (uwCandidate == null) {
+            stopCompanionPreview(blocking = false)
+        }
+
+        if (pendingStartVideoAfterRebind && effectiveMode == CameraMode.VIDEO) {
+            pendingStartVideoAfterRebind = false
+            scope.launch {
+                delay(40L)
+                if (_uiState.value.mode == CameraMode.VIDEO && activeRecording == null) {
+                    startVideoRecording()
+                }
+            }
+        }
     }
 
     private fun supports60Fps(info: CameraInfo): Boolean {
@@ -972,9 +1862,13 @@ class CameraEngine(
                 .firstOrNull { it in safeMin..0.88f }
                 ?.coerceIn(safeMin, 0.88f)
                 ?: safeMin
-            val roundedUw = ((opticalUw * 10f).roundToInt() / 10f).coerceIn(safeMin, 0.88f)
-            val targetRatio = if (abs(roundedUw - safeMin) < 0.08f) safeMin else roundedUw
-            candidates.add(ZoomPreset(targetRatio, formatZoomPresetLabel(roundedUw)))
+            val useMinBound = abs(opticalUw - safeMin) < 0.16f
+            val targetRatio = if (useMinBound) {
+                safeMin
+            } else {
+                ((opticalUw * 10f).roundToInt() / 10f).coerceIn(safeMin, 0.88f)
+            }
+            candidates.add(ZoomPreset(targetRatio, formatZoomPresetLabel(targetRatio)))
         }
 
         val oneX = 1.0f.coerceIn(safeMin, safeMax)
@@ -1064,6 +1958,8 @@ class CameraEngine(
             state.isFrontCamera
         }
 
+        activeDiscreteCameraId = null
+        pendingDiscreteNativeZoom = null
         _uiState.update {
             it.copy(
                 mode = mode,
@@ -1094,6 +1990,8 @@ class CameraEngine(
             state.flashOption
         }
 
+        activeDiscreteCameraId = null
+        pendingDiscreteNativeZoom = null
         _uiState.update {
             it.copy(
                 isFrontCamera = nextFront,
@@ -1102,7 +2000,7 @@ class CameraEngine(
                 exposureIndex = 0,
             )
         }
-        rebindCamera()
+        requestSmoothRebind(isZoomingOut = false)
     }
 
     fun cycleFlash() {
@@ -1134,7 +2032,11 @@ class CameraEngine(
         _uiState.update { it.copy(flashOption = next) }
         if (state.hasFlashUnit) {
             imageCaptureUseCase?.flashMode = next.toImageCaptureFlashMode()
-            boundCamera?.cameraControl?.enableTorch(next == FlashOption.TORCH)
+            if (state.isCompanionPreviewActive) {
+                companionController.setTorchEnabled(next == FlashOption.TORCH)
+            } else {
+                boundCamera?.cameraControl?.enableTorch(next == FlashOption.TORCH)
+            }
         } else {
             imageCaptureUseCase?.flashMode = ImageCapture.FLASH_MODE_OFF
         }
@@ -1155,7 +2057,13 @@ class CameraEngine(
             _uiState.value.recordingState == RecordingState.IDLE &&
             activeRecording == null
         ) {
+            val wasCompanion = _uiState.value.isCompanionPreviewActive
+            val savedZoom = _uiState.value.zoomRatio
+            stopCompanionPreview(blocking = true)
             rebindCamera()
+            if (wasCompanion) {
+                pendingCompanionTargetZoom = savedZoom
+            }
         }
     }
 
@@ -1262,14 +2170,206 @@ class CameraEngine(
         }
     }
 
+    /**
+     * Smoothly animates zoom to a preset target (e.g. tapping 0.7x / 1x / 2x / 5x) in logarithmic
+     * zoom space, matching OPPO Camera's ZoomAnimatorUtil curve while cancelling immediately if
+     * the user starts dragging or pinching.
+     */
+    fun animateZoomTo(targetRatio: Float) {
+        if (!targetRatio.isFinite()) return
+        val state = _uiState.value
+        if (state.maxZoomRatio <= state.minZoomRatio) return
+        val clampedTarget = targetRatio.coerceIn(state.minZoomRatio, state.maxZoomRatio)
+        val startRatio = state.zoomRatio.coerceIn(state.minZoomRatio, state.maxZoomRatio)
+
+        // If we are on single-lens fallback and crossing a lens boundary, switch directly without
+        // stepping through rebinds mid-animation.
+        val compLens = companionLensEntry
+        val hasDualStream = compLens != null &&
+            !concurrentPrewarmUnsupported &&
+            companionController.isReadyFor(compLens.cameraId) &&
+            state.recordingState == RecordingState.IDLE &&
+            activeRecording == null
+        if (isUsingDiscreteLenses && !hasDualStream) {
+            val curLens = activeDiscreteLens
+            if (curLens != null && (clampedTarget < curLens.exactRatio - 0.05f)) {
+                setZoomRatio(clampedTarget)
+                return
+            }
+        }
+
+        if (abs(clampedTarget - startRatio) < 0.015f) {
+            setZoomRatio(clampedTarget)
+            return
+        }
+
+        cancelZoomAnimation()
+        val lnStart = ln(startRatio.coerceAtLeast(0.1f).toDouble())
+        val lnEnd = ln(clampedTarget.coerceAtLeast(0.1f).toDouble())
+        val logDist = abs(lnEnd - lnStart)
+        val crossesToMain = hasDualStream && startRatio < 0.995f && clampedTarget >= 0.995f
+
+        // Pre-enable live CaptureResult tracking on the companion camera at t=0 when zooming up
+        // across 1.0x so fresh HAL feedback is already flowing when the curve crosses 1.0x.
+        if (crossesToMain) {
+            companionController.setReportZoomResults(true)
+        }
+
+        // Single continuous logarithmic S-curve with zero pause at 1.0x:
+        // At t_cross, the incoming camera immediately continues along the SAME curve while the
+        // visual layer handoff waits for the outgoing camera's real CaptureResult to reach ~1.0x.
+        // Because both HAL pipelines share ~2-frame latency, the incoming camera's post-1.0x frames
+        // arrive on screen right as the outgoing camera finishes displaying 1.0x — continuous flow!
+        val animDurationMs = (230L + (logDist * 85.0).toLong()).coerceIn(250L, 400L)
+        val anim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = animDurationMs
+            interpolator = ZOOM_PRESET_INTERPOLATOR
+            addUpdateListener { va ->
+                val frac = (va.animatedValue as Float).toDouble()
+                val z = if (frac >= 0.999) clampedTarget else exp(lnStart + (lnEnd - lnStart) * frac).toFloat()
+                applyZoomRatioInternal(z, fromAnimator = true)
+            }
+        }
+        zoomAnimator = anim
+        anim.start()
+    }
+
     fun setZoomRatio(ratio: Float) {
+        cancelZoomAnimation()
+        applyZoomRatioInternal(ratio, fromAnimator = false)
+    }
+
+    private fun applyZoomRatioInternal(ratio: Float, fromAnimator: Boolean) {
         if (!ratio.isFinite()) return
         val camera = boundCamera ?: return
         val state = _uiState.value
         if (state.maxZoomRatio <= state.minZoomRatio) return
         val clamped = ratio.coerceIn(state.minZoomRatio, state.maxZoomRatio)
+        lastUserZoomSetTimeMs = SystemClock.uptimeMillis()
+
+        if (isUsingDiscreteLenses) {
+            val lenses = activeDiscreteLenses
+            val currentLens = activeDiscreteLens
+            if (lenses.size > 1 && currentLens != null) {
+                // Fast-path: 0ms concurrent dual-stream handoff between main (1.0x+) and preloaded ultrawide (< 1.0x)
+                val compLens = companionLensEntry
+                val canUseCompanion = compLens != null &&
+                    !concurrentPrewarmUnsupported &&
+                    state.recordingState == RecordingState.IDLE &&
+                    activeRecording == null &&
+                    currentLens.exactRatio >= 0.95f &&
+                    compLens.exactRatio < 0.95f &&
+                    (state.mode == CameraMode.PHOTO || state.mode == CameraMode.VIDEO)
+                if (canUseCompanion && compLens != null) {
+                    val wantsUltrawide = clamped < 0.995f
+                    if (wantsUltrawide) {
+                        val uwNative = (clamped / compLens.exactRatio)
+                            .coerceIn(compLens.nativeMinZoom, compLens.nativeMaxZoom)
+                        val effectiveVirtual = (uwNative * compLens.exactRatio)
+                            .coerceIn(state.minZoomRatio, 0.994f)
+                        if (lastAppliedCompanionNativeZoom.isNaN() ||
+                            abs(lastAppliedCompanionNativeZoom - uwNative) >= 0.001f
+                        ) {
+                            lastAppliedCompanionNativeZoom = uwNative
+                            companionController.setNativeZoom(uwNative)
+                        }
+                        if (companionController.isReadyFor(compLens.cameraId)) {
+                            pendingCompanionTargetZoom = null
+                            companionController.setForegroundActive(true)
+                            // Edge-triggered: park primary camera at 1.0x ONCE via coalesced dispatch
+                            val needsBoundaryFlush = lastAppliedMainNativeZoom.isNaN() ||
+                                abs(lastAppliedMainNativeZoom - currentLens.nativeMinZoom) >= 0.001f
+                            if (needsBoundaryFlush) {
+                                submitMainNativeZoom(camera, currentLens.nativeMinZoom, force = true)
+                            }
+                            _uiState.update { it.copy(zoomRatio = effectiveVirtual) }
+                            scheduleVisualCompanionState(showCompanion = true, immediate = false)
+                            return
+                        } else {
+                            // Companion still warming up in the first ~150ms after cold start
+                            pendingCompanionTargetZoom = effectiveVirtual
+                            if (!companionController.isOpenOrOpeningFor(compLens.cameraId)) {
+                                scheduleCompanionPreload(
+                                    uwLens = compLens,
+                                    aspectRatio = state.aspectRatio,
+                                    delayMs = 0L,
+                                )
+                            }
+                            companionController.setForegroundActive(true)
+                            _uiState.update { it.copy(zoomRatio = effectiveVirtual) }
+                            return
+                        }
+                    } else {
+                        // Zooming >= 1.0x: instant 0ms switch back to primary camera stream
+                        pendingCompanionTargetZoom = null
+                        val mainNative = (clamped / currentLens.exactRatio)
+                            .coerceIn(currentLens.nativeMinZoom, currentLens.nativeMaxZoom)
+                        val effectiveVirtual = (mainNative * currentLens.exactRatio)
+                            .coerceIn(1.0f, state.maxZoomRatio)
+                        submitMainNativeZoom(camera, mainNative)
+                        // Edge-triggered: park companion at exact 1.0x FOV boundary ONCE (not 120Hz!)
+                        val boundaryUwZoom = (1.0f / compLens.exactRatio)
+                            .coerceIn(compLens.nativeMinZoom, compLens.nativeMaxZoom)
+                        if (lastAppliedCompanionNativeZoom.isNaN() ||
+                            abs(lastAppliedCompanionNativeZoom - boundaryUwZoom) >= 0.002f
+                        ) {
+                            lastAppliedCompanionNativeZoom = boundaryUwZoom
+                            companionController.setNativeZoom(boundaryUwZoom)
+                        }
+                        companionController.setForegroundActive(false)
+                        _uiState.update { it.copy(zoomRatio = effectiveVirtual) }
+                        scheduleVisualCompanionState(showCompanion = false, immediate = false)
+                        return
+                    }
+                }
+
+                // Fallback path for devices without concurrent camera support (or during/after single-lens rebind)
+                val canSwitchLens = state.recordingState == RecordingState.IDLE &&
+                    activeRecording == null &&
+                    !state.isCapturing &&
+                    !isWaitingForExposure
+                val targetLens = if (canSwitchLens) {
+                    val exactPresetHit = lenses.firstOrNull { abs(clamped - it.exactRatio) <= 0.04f }
+                    if (exactPresetHit != null) {
+                        exactPresetHit
+                    } else if (clamped < currentLens.exactRatio) {
+                        val lower = lenses.lastOrNull { it.exactRatio < currentLens.exactRatio }
+                        if (lower != null && clamped <= currentLens.exactRatio - 0.12f) {
+                            lenses.lastOrNull { clamped >= it.exactRatio - 0.03f } ?: lower
+                        } else {
+                            currentLens
+                        }
+                    } else {
+                        val higher = lenses.firstOrNull { it.exactRatio > currentLens.exactRatio }
+                        if (higher != null && clamped >= higher.exactRatio - 0.03f) {
+                            lenses.lastOrNull { clamped >= it.exactRatio - 0.03f } ?: higher
+                        } else {
+                            currentLens
+                        }
+                    }
+                } else {
+                    currentLens
+                }
+                val nativeTarget = (clamped / targetLens.exactRatio)
+                    .coerceIn(targetLens.nativeMinZoom, targetLens.nativeMaxZoom)
+                if (targetLens.cameraId != currentLens.cameraId) {
+                    val zoomingOut = targetLens.exactRatio < currentLens.exactRatio
+                    activeDiscreteCameraId = targetLens.cameraId
+                    pendingDiscreteNativeZoom = nativeTarget
+                    _uiState.update { it.copy(zoomRatio = clamped) }
+                    requestSmoothRebind(isZoomingOut = zoomingOut)
+                    return
+                }
+                val effectiveVirtual = (nativeTarget * currentLens.exactRatio)
+                    .coerceIn(state.minZoomRatio, state.maxZoomRatio)
+                _uiState.update { it.copy(zoomRatio = effectiveVirtual) }
+                submitMainNativeZoom(camera, nativeTarget)
+                return
+            }
+        }
+
         _uiState.update { it.copy(zoomRatio = clamped) }
-        camera.cameraControl.setZoomRatio(clamped)
+        submitMainNativeZoom(camera, clamped)
     }
 
     fun scaleZoomBy(scaleFactor: Float) {
@@ -1282,6 +2382,9 @@ class CameraEngine(
         if (!state.isExposureSupported) return
         val clamped = index.coerceIn(state.exposureMin, state.exposureMax)
         boundCamera?.cameraControl?.setExposureCompensationIndex(clamped)
+        if (state.isCompanionPreviewActive) {
+            companionController.setExposureIndex(clamped)
+        }
         _uiState.update { it.copy(exposureIndex = clamped) }
         if (!state.isAeAfLocked) {
             focusAutoCancelJob?.cancel()
@@ -1302,6 +2405,9 @@ class CameraEngine(
         val state = _uiState.value
         if (state.isExposureSupported) {
             boundCamera?.cameraControl?.setExposureCompensationIndex(0)
+            if (state.isCompanionPreviewActive) {
+                companionController.setExposureIndex(0)
+            }
         }
         if (state.exposureIndex != 0) {
             _uiState.update { it.copy(exposureIndex = 0) }
@@ -1316,14 +2422,20 @@ class CameraEngine(
             _uiState.update { it.copy(isAeAfLocked = false) }
         }
         resetExposure()
-        val point = previewView.meteringPointFactory.createPoint(x, y)
-        val action = FocusMeteringAction.Builder(
-            point,
-            FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE,
-        )
-            .setAutoCancelDuration(FOCUS_AUTO_CANCEL_SECONDS, TimeUnit.SECONDS)
-            .build()
-        camera.cameraControl.startFocusAndMetering(action)
+        if (_uiState.value.isCompanionPreviewActive) {
+            companionController.focusAt(
+                x, y, previewView.width.toFloat(), previewView.height.toFloat(), lockAeAf = false,
+            )
+        } else {
+            val point = previewView.meteringPointFactory.createPoint(x, y)
+            val action = FocusMeteringAction.Builder(
+                point,
+                FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE,
+            )
+                .setAutoCancelDuration(FOCUS_AUTO_CANCEL_SECONDS, TimeUnit.SECONDS)
+                .build()
+            camera.cameraControl.startFocusAndMetering(action)
+        }
         focusAutoCancelJob = scope.launch {
             delay(FOCUS_AUTO_CANCEL_SECONDS * 1000L)
             if (!_uiState.value.isAeAfLocked) {
@@ -1337,14 +2449,20 @@ class CameraEngine(
         val camera = boundCamera ?: return
         focusAutoCancelJob?.cancel()
         focusAutoCancelJob = null
-        val point = previewView.meteringPointFactory.createPoint(x, y)
-        val action = FocusMeteringAction.Builder(
-            point,
-            FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE,
-        )
-            .disableAutoCancel()
-            .build()
-        camera.cameraControl.startFocusAndMetering(action)
+        if (_uiState.value.isCompanionPreviewActive) {
+            companionController.focusAt(
+                x, y, previewView.width.toFloat(), previewView.height.toFloat(), lockAeAf = true,
+            )
+        } else {
+            val point = previewView.meteringPointFactory.createPoint(x, y)
+            val action = FocusMeteringAction.Builder(
+                point,
+                FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE,
+            )
+                .disableAutoCancel()
+                .build()
+            camera.cameraControl.startFocusAndMetering(action)
+        }
         _uiState.update { it.copy(isAeAfLocked = true) }
     }
 
@@ -1352,6 +2470,9 @@ class CameraEngine(
         focusAutoCancelJob?.cancel()
         focusAutoCancelJob = null
         boundCamera?.cameraControl?.cancelFocusAndMetering()
+        if (_uiState.value.isCompanionPreviewActive) {
+            companionController.cancelFocusAndUnlock()
+        }
         _uiState.update { it.copy(isAeAfLocked = false) }
         resetExposure()
     }
@@ -1487,6 +2608,19 @@ class CameraEngine(
 
     fun onActivityResume() {
         updateLightSensorMonitoring()
+        val st = _uiState.value
+        val plan = activePlanFor(st)
+        if (isUsingDiscreteLenses &&
+            !st.isFrontCamera &&
+            st.recordingState == RecordingState.IDLE &&
+            activeRecording == null &&
+            (st.mode == CameraMode.PHOTO || st.mode == CameraMode.VIDEO)
+        ) {
+            val uw = plan.discreteLenses.firstOrNull { it.cameraId != plan.mainPhysicalCameraId && it.exactRatio < 0.95f }
+            if (uw != null && !companionController.isOpenOrOpeningFor(uw.cameraId)) {
+                scheduleCompanionPreload(uw, st.aspectRatio, delayMs = 150L)
+            }
+        }
     }
 
     fun onActivityStop() {
@@ -1502,6 +2636,7 @@ class CameraEngine(
         if (activeRecording != null) {
             activeRecording?.stop()
         }
+        stopCompanionPreview(blocking = false)
     }
 
     private fun startCountdownAndCapture(seconds: Int) {
@@ -1533,12 +2668,124 @@ class CameraEngine(
         }
     }
 
+    private fun capturePhotoFromCompanion(state: CameraUiState, isIntentPhoto: Boolean) {
+        inFlightCaptures += 1
+        isWaitingForExposure = true
+        if (isIntentPhoto) {
+            isIntentCaptureInFlight = true
+        }
+        syncCapturingState()
+
+        if (state.shutterSound) {
+            playSoundSafe(MediaActionSound.SHUTTER_CLICK)
+        }
+        _events.tryEmit(CameraEvent.ShutterFlash)
+
+        val deviceDegrees = when (currentRotation) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+        val jpegOrientation = (companionController.getSensorOrientation() - deviceDegrees + 360) % 360
+        val location = if (state.saveLocation) getLastKnownLocation() else null
+
+        companionController.capturePhoto(
+            jpegOrientation = jpegOrientation,
+            flashOption = state.flashOption,
+            location = location,
+        ) { bytes ->
+            scope.launch {
+                if (bytes == null || bytes.isEmpty()) {
+                    inFlightCaptures = (inFlightCaptures - 1).coerceAtLeast(0)
+                    isWaitingForExposure = false
+                    if (isIntentPhoto) isIntentCaptureInFlight = false
+                    syncCapturingState()
+                    _events.tryEmit(CameraEvent.ToastMessage(R.string.error_capture_failed))
+                    return@launch
+                }
+
+                if (isIntentPhoto) {
+                    val savedFile = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val tempFile = File(context.cacheDir, "avium_capture_${System.currentTimeMillis()}.jpg")
+                            tempFile.writeBytes(bytes)
+                            tempFile
+                        }.getOrNull()
+                    }
+                    inFlightCaptures = (inFlightCaptures - 1).coerceAtLeast(0)
+                    isWaitingForExposure = false
+                    isIntentCaptureInFlight = false
+                    if (savedFile != null) {
+                        val bmp = galleryRepository.decodeOrientedBitmap(savedFile)
+                        _uiState.update {
+                            it.copy(
+                                isCapturing = false,
+                                pendingIntentCapture = PendingIntentCapture(
+                                    file = savedFile,
+                                    isVideo = false,
+                                    previewBitmap = bmp,
+                                ),
+                            )
+                        }
+                    } else {
+                        syncCapturingState()
+                        _events.tryEmit(CameraEvent.ToastMessage(R.string.error_capture_failed))
+                    }
+                    return@launch
+                }
+
+                val savedUri = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+                        val cv = ContentValues().apply {
+                            put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_$timestamp")
+                            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/Camera")
+                        }
+                        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)
+                            ?: return@runCatching null
+                        context.contentResolver.openOutputStream(uri)?.use { os ->
+                            os.write(bytes)
+                        } ?: run {
+                            context.contentResolver.delete(uri, null, null)
+                            return@runCatching null
+                        }
+                        uri
+                    }.getOrNull()
+                }
+                inFlightCaptures = (inFlightCaptures - 1).coerceAtLeast(0)
+                isWaitingForExposure = false
+                syncCapturingState()
+                if (savedUri != null) {
+                    if (_uiState.value.isSecureMode) {
+                        secureSessionMedia.add(SecureMediaRef(savedUri, isVideo = false))
+                    }
+                    val thumb = galleryRepository.loadThumbnailForUri(savedUri, isVideo = false)
+                    if (thumb != null) {
+                        _uiState.update { it.copy(latestMedia = thumb) }
+                    }
+                } else {
+                    _events.tryEmit(CameraEvent.ToastMessage(R.string.error_capture_failed))
+                }
+            }
+        }
+    }
+
     private fun capturePhotoNow(isSnapshot: Boolean = false) {
-        val imageCapture = imageCaptureUseCase ?: return
         val state = _uiState.value
         val isIntentPhoto = !isSnapshot && state.launchPurpose == LaunchPurpose.IMAGE_CAPTURE_INTENT
         if (isIntentPhoto && (isIntentCaptureInFlight || inFlightCaptures > 0)) return
         if (!isIntentPhoto && (isWaitingForExposure || inFlightCaptures >= MAX_IN_FLIGHT_CAPTURES)) return
+
+        if (!isSnapshot && (logicalCompanionActive || state.isCompanionPreviewActive) && companionLensEntry != null &&
+            companionController.isReadyFor(companionLensEntry!!.cameraId)
+        ) {
+            capturePhotoFromCompanion(state, isIntentPhoto)
+            return
+        }
+
+        val imageCapture = imageCaptureUseCase ?: return
 
         inFlightCaptures += 1
         isWaitingForExposure = true
@@ -1746,10 +2993,27 @@ class CameraEngine(
 
     @SuppressLint("MissingPermission")
     private fun startVideoRecording() {
-        val videoCapture = videoCaptureUseCase ?: return
         if (activeRecording != null || _uiState.value.recordingState != RecordingState.IDLE) return
 
         val state = _uiState.value
+        if (state.isCompanionPreviewActive) {
+            val compLens = companionLensEntry
+            if (compLens != null) {
+                val targetNative = (state.zoomRatio / compLens.exactRatio)
+                    .coerceIn(compLens.nativeMinZoom, compLens.nativeMaxZoom)
+                pendingStartVideoAfterRebind = true
+                activeDiscreteCameraId = compLens.cameraId
+                pendingDiscreteNativeZoom = targetNative
+                stopCompanionPreview(blocking = true)
+                requestSmoothRebind(isZoomingOut = true)
+                return
+            }
+        } else {
+            // Release standby companion camera while recording on main lens to save power/thermals
+            stopCompanionPreview(blocking = false)
+        }
+
+        val videoCapture = videoCaptureUseCase ?: return
         val hasAudioPermission = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.RECORD_AUDIO
@@ -1807,6 +3071,7 @@ class CameraEngine(
                                 recordingDurationMs = 0L,
                             )
                         }
+                        refreshDiscreteZoomWindow(lockToActiveLens = true)
                     }
                     is VideoRecordEvent.Pause -> {
                         _uiState.update { it.copy(recordingState = RecordingState.PAUSED) }
@@ -1825,6 +3090,23 @@ class CameraEngine(
                                 recordingState = RecordingState.IDLE,
                                 recordingDurationMs = 0L,
                             )
+                        }
+                        refreshDiscreteZoomWindow(lockToActiveLens = false)
+                        val stAfterVid = _uiState.value
+                        val planAfterVid = activePlanFor(stAfterVid)
+                        if (isUsingDiscreteLenses && !stAfterVid.isFrontCamera && !concurrentPrewarmUnsupported) {
+                            if (activeDiscreteCameraId != planAfterVid.mainPhysicalCameraId &&
+                                planAfterVid.mainPhysicalCameraId != null
+                            ) {
+                                // Recorded on ultrawide via CameraX; keep ultrawide active until user switches back
+                            } else {
+                                val uw = planAfterVid.discreteLenses.firstOrNull {
+                                    it.cameraId != planAfterVid.mainPhysicalCameraId && it.exactRatio < 0.95f
+                                }
+                                if (uw != null) {
+                                    scheduleCompanionPreload(uw, AspectRatioOption.RATIO_16_9, delayMs = 200L)
+                                }
+                            }
                         }
                         if (_uiState.value.shutterSound) {
                             playSoundSafe(MediaActionSound.STOP_VIDEO_RECORDING)
@@ -1976,6 +3258,14 @@ class CameraEngine(
     }
 
     fun release(deletePendingCapture: Boolean = true) {
+        cancelZoomAnimation()
+        cancelVisualHandoff()
+        clearLensTransitionImmediately()
+        companionPreloadJob?.cancel()
+        companionPreloadJob = null
+        companionController.release()
+        observedStreamStateLiveData?.removeObserver(streamStateObserver)
+        observedStreamStateLiveData = null
         observedZoomLiveData?.removeObserver(zoomObserver)
         observedZoomLiveData = null
         dismissScreenFlash()
@@ -2009,5 +3299,11 @@ class CameraEngine(
         private const val SCREEN_FLASH_PRE_CAPTURE_MS = 180L
         private const val SCREEN_FLASH_WATCHDOG_MS = 3_500L
         private const val SCREEN_FLASH_AUTO_LUX_THRESHOLD = 40f
+        private const val MAIN_ZOOM_MIN_INTERVAL_MS = 28L
+        private const val MAIN_HANDOFF_READY_ZOOM = 1.08f
+        private const val COMPANION_HANDOFF_READY_VIRTUAL_ZOOM = 0.94f
+        private const val COMPANION_HANDOFF_NEAR_BOUNDARY_DELAY_MS = 35L
+        private const val COMPANION_HANDOFF_WATCHDOG_MS = 220L
+        private val ZOOM_PRESET_INTERPOLATOR = PathInterpolator(0.32f, 0f, 0.2f, 1f)
     }
 }

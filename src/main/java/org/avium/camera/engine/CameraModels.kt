@@ -140,6 +140,12 @@ data class ZoomPreset(
     val label: String,
 )
 
+data class LensTransitionSnapshot(
+    val bitmap: Bitmap,
+    val isZoomingOut: Boolean,
+    val token: Long,
+)
+
 data class CameraUiState(
     val mode: CameraMode = CameraMode.PHOTO,
     val isFrontCamera: Boolean = false,
@@ -182,6 +188,9 @@ data class CameraUiState(
     val countdownSeconds: Int = 0,
     val isCapturing: Boolean = false,
     val isCameraReady: Boolean = false,
+    val isSwitchingLens: Boolean = false,
+    val isCompanionPreviewActive: Boolean = false,
+    val lensTransitionSnapshot: LensTransitionSnapshot? = null,
     val lastQrResult: QrScanResult? = null,
     val photoQrHint: QrScanResult? = null,
     val latestMedia: MediaThumbnail? = null,
