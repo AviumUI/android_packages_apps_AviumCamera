@@ -50,7 +50,7 @@ fun PermissionScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .background(MaterialTheme.colorScheme.surfaceContainer)
             .safeDrawingPadding()
             .verticalScroll(rememberScrollState())
             .padding(20.dp),
@@ -60,9 +60,8 @@ fun PermissionScreen(
             modifier = Modifier
                 .widthIn(max = 460.dp)
                 .fillMaxWidth(),
-            shape = RoundedCornerShape(32.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            tonalElevation = 2.dp,
+            shape = RoundedCornerShape(28.dp),
+            color = MaterialTheme.colorScheme.surfaceBright,
         ) {
             Column(
                 modifier = Modifier.padding(horizontal = 24.dp, vertical = 32.dp),

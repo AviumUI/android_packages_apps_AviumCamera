@@ -16,9 +16,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -27,17 +26,22 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalToggleButton
+import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.ToggleButtonDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -227,7 +231,7 @@ fun CameraSettingsSheet(
     }
 
     val segmentedCardColors = ListItemDefaults.segmentedColors(
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        containerColor = MaterialTheme.colorScheme.surfaceBright,
         contentColor = MaterialTheme.colorScheme.onSurface,
         supportingContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
     )
@@ -236,7 +240,7 @@ fun CameraSettingsSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
         contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
         Box(
@@ -248,22 +252,21 @@ fun CameraSettingsSheet(
                     .widthIn(max = 560.dp)
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = if (isCompactWidth) 14.dp else 20.dp)
+                    .padding(horizontal = if (isCompactWidth) 14.dp else 16.dp)
                     .navigationBarsPadding()
                     .padding(bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 Text(
                     text = stringResource(R.string.settings_title),
                     style = MaterialTheme.typography.headlineSmallEmphasized,
-                    modifier = Modifier.padding(horizontal = 4.dp),
+                    modifier = Modifier.padding(horizontal = 8.dp),
                 )
 
                 Text(
                     text = stringResource(R.string.settings_section_capture),
-                    style = MaterialTheme.typography.titleMediumEmphasized,
+                    style = MaterialTheme.typography.labelLargeEmphasized,
                     color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(horizontal = 4.dp),
+                    modifier = Modifier.padding(start = 8.dp, top = 20.dp, bottom = 8.dp),
                 )
 
                 // Official MD3E SegmentedListItem group with Connected FilledTonalToggleButton selectors
@@ -273,6 +276,7 @@ fun CameraSettingsSheet(
                         shapes = ListItemDefaults.segmentedShapes(index = 0, count = captureRowCount),
                         colors = segmentedCardColors,
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                        modifier = Modifier.defaultMinSize(minHeight = 72.dp),
                     ) {
                         ConnectedOptionSettingContent(
                             title = stringResource(R.string.settings_aspect_ratio),
@@ -287,6 +291,7 @@ fun CameraSettingsSheet(
                         shapes = ListItemDefaults.segmentedShapes(index = 1, count = captureRowCount),
                         colors = segmentedCardColors,
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                        modifier = Modifier.defaultMinSize(minHeight = 72.dp),
                     ) {
                         ConnectedOptionSettingContent(
                             title = stringResource(R.string.settings_video_quality),
@@ -302,6 +307,7 @@ fun CameraSettingsSheet(
                             shapes = ListItemDefaults.segmentedShapes(index = 2, count = captureRowCount),
                             colors = segmentedCardColors,
                             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                            modifier = Modifier.defaultMinSize(minHeight = 72.dp),
                         ) {
                             ConnectedOptionSettingContent(
                                 title = stringResource(R.string.settings_video_fps),
@@ -323,6 +329,7 @@ fun CameraSettingsSheet(
                         ),
                         colors = segmentedCardColors,
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                        modifier = Modifier.defaultMinSize(minHeight = 72.dp),
                     ) {
                         ConnectedOptionSettingContent(
                             title = stringResource(R.string.settings_capture_priority),
@@ -337,13 +344,11 @@ fun CameraSettingsSheet(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(2.dp))
-
                 Text(
                     text = stringResource(R.string.settings_section_behavior),
-                    style = MaterialTheme.typography.titleMediumEmphasized,
+                    style = MaterialTheme.typography.labelLargeEmphasized,
                     color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(horizontal = 4.dp),
+                    modifier = Modifier.padding(start = 8.dp, top = 20.dp, bottom = 8.dp),
                 )
 
                 // Official MD3E SegmentedListItem preferences group
@@ -359,6 +364,7 @@ fun CameraSettingsSheet(
                                 count = behaviorItems.size,
                             ),
                             colors = segmentedCardColors,
+                            modifier = Modifier.defaultMinSize(minHeight = 72.dp),
                             supportingContent = {
                                 Text(
                                     text = item.subtitle,
@@ -369,6 +375,18 @@ fun CameraSettingsSheet(
                                 Switch(
                                     checked = item.checked,
                                     onCheckedChange = null,
+                                    thumbContent = {
+                                        Icon(
+                                            imageVector = if (item.checked) Icons.Rounded.Check else Icons.Rounded.Close,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(SwitchDefaults.IconSize),
+                                            tint = if (item.checked) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.surfaceContainerHighest
+                                            },
+                                        )
+                                    },
                                 )
                             },
                         ) {
@@ -395,7 +413,7 @@ private fun <T> ConnectedOptionSettingContent(
 ) {
     val haptic = LocalHapticFeedback.current
     val toggleColors = ToggleButtonDefaults.filledTonalToggleButtonColors(
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
         checkedContainerColor = MaterialTheme.colorScheme.primaryContainer,
         checkedContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
