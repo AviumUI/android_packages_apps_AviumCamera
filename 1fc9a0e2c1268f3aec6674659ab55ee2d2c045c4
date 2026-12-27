@@ -1,0 +1,38 @@
+{
+  "comments": [
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "bcbbc3eb_24b2b033",
+        "filename": "src/main/java/org/avium/camera/ui/CameraScreen.kt",
+        "patchSetId": 6
+      },
+      "lineNbr": 2947,
+      "author": {
+        "id": 1000000
+      },
+      "writtenOn": "2026-12-27T10:30:59Z",
+      "side": 1,
+      "message": "`WifiNetworkSuggestion.Builder().setSsid(ssid)`、`setWpa2Passphrase(pass)` 与 `suggestionBuilder.build()` 在 `runCatching` 之外调用。对非 ASCII 密码、长度不在 8..63 范围内的密码（如 WEP/短密码/异常二维码）或超 32 字节 SSID，Framework 会直接抛出 `IllegalArgumentException`/`IllegalStateException` 导致 UI 线程崩溃；请将其整体移入下方 `runCatching` 块内，使异常回退至 `Settings.ACTION_WIFI_SETTINGS`。",
+      "revId": "1fc9a0e2c1268f3aec6674659ab55ee2d2c045c4",
+      "serverId": "1ec6b3db-b2c1-4fa4-84a2-4c7efe89ba71"
+    },
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "eab990f9_fc99e885",
+        "filename": "src/main/java/org/avium/camera/ui/CameraScreen.kt",
+        "patchSetId": 6
+      },
+      "lineNbr": 3130,
+      "author": {
+        "id": 1000000
+      },
+      "writtenOn": "2026-12-27T10:30:59Z",
+      "side": 1,
+      "message": "与 `QrResultCard` 相同的问题：`executePrimaryQrAction` 中 `WifiNetworkSuggestion.Builder` 的 `setSsid`/`setWpa2Passphrase`/`build()` 未包裹在 `runCatching` 内，点击拍照模式 QR 浮条上的无效/非 WPA2 Wi-Fi 二维码会直接崩溃。请移入 `runCatching` 内并安全回退到 `ACTION_WIFI_SETTINGS`。",
+      "revId": "1fc9a0e2c1268f3aec6674659ab55ee2d2c045c4",
+      "serverId": "1ec6b3db-b2c1-4fa4-84a2-4c7efe89ba71"
+    }
+  ]
+}
