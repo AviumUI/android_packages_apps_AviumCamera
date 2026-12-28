@@ -492,8 +492,55 @@ class CameraEngine(
         previewView.previewStreamState.observe(lifecycleOwner, streamStateObserver)
         scope.launch {
             ensureInitialized()
+            if (currentPreviewView !== previewView || _uiState.value.pendingIntentCapture != null) {
+                return@launch
+            }
             rebindCamera()
             refreshGalleryThumbnail()
+        }
+    }
+
+    fun detachPreviewIfCurrent(previewView: PreviewView) {
+        if (currentPreviewView === previewView) {
+            unbindPreview()
+        }
+    }
+
+    fun unbindPreview() {
+        cancelZoomAnimation()
+        cancelVisualHandoff()
+        clearLensTransitionImmediately()
+        mainZoomFlushJob?.cancel()
+        mainZoomFlushJob = null
+        companionPreloadJob?.cancel()
+        companionPreloadJob = null
+        stopCompanionPreview(blocking = false)
+        observedStreamStateLiveData?.removeObserver(streamStateObserver)
+        observedStreamStateLiveData = null
+        observedZoomLiveData?.removeObserver(zoomObserver)
+        observedZoomLiveData = null
+        dismissScreenFlash()
+        dismissPhotoQrHint(suppressSameCode = false)
+        unregisterLightSensor()
+        focusAutoCancelJob?.cancel()
+        focusAutoCancelJob = null
+        cancelCountdown()
+        previewUseCase?.surfaceProvider = null
+        imageAnalysisUseCase?.clearAnalyzer()
+        cameraProvider?.unbindAll()
+        boundCamera = null
+        previewUseCase = null
+        imageCaptureUseCase = null
+        videoCaptureUseCase = null
+        imageAnalysisUseCase = null
+        currentLifecycleOwner = null
+        currentPreviewView = null
+        _uiState.update {
+            it.copy(
+                isCameraReady = false,
+                isSwitchingLens = false,
+                isAeAfLocked = false,
+            )
         }
     }
 
@@ -632,6 +679,7 @@ class CameraEngine(
             val st = _uiState.value
             if (concurrentPrewarmUnsupported ||
                 st.isFrontCamera ||
+                st.pendingIntentCapture != null ||
                 st.recordingState != RecordingState.IDLE ||
                 activeRecording != null ||
                 (st.mode != CameraMode.PHOTO && st.mode != CameraMode.VIDEO)
@@ -1424,6 +1472,7 @@ class CameraEngine(
         pendingMainZoomToSend = Float.NaN
         mainZoomFlushJob?.cancel()
         mainZoomFlushJob = null
+        if (_uiState.value.pendingIntentCapture != null) return
         val provider = cameraProvider ?: return
         val lifecycleOwner = currentLifecycleOwner ?: return
         val previewView = currentPreviewView ?: return
@@ -1451,6 +1500,8 @@ class CameraEngine(
         dismissPhotoQrHint(suppressSameCode = false)
         focusAutoCancelJob?.cancel()
         focusAutoCancelJob = null
+        previewUseCase?.surfaceProvider = null
+        imageAnalysisUseCase?.clearAnalyzer()
         boundCamera = null
         previewUseCase = null
         imageCaptureUseCase = null
@@ -3261,6 +3312,8 @@ class CameraEngine(
         cancelZoomAnimation()
         cancelVisualHandoff()
         clearLensTransitionImmediately()
+        mainZoomFlushJob?.cancel()
+        mainZoomFlushJob = null
         companionPreloadJob?.cancel()
         companionPreloadJob = null
         companionController.release()
@@ -3281,7 +3334,16 @@ class CameraEngine(
             pendingVideoTempFile?.delete()
             pendingVideoTempFile = null
         }
+        previewUseCase?.surfaceProvider = null
+        imageAnalysisUseCase?.clearAnalyzer()
         cameraProvider?.unbindAll()
+        boundCamera = null
+        previewUseCase = null
+        imageCaptureUseCase = null
+        videoCaptureUseCase = null
+        imageAnalysisUseCase = null
+        currentLifecycleOwner = null
+        currentPreviewView = null
         runCatching { mediaActionSound.release() }
         analysisExecutor.shutdown()
         scope.cancel()

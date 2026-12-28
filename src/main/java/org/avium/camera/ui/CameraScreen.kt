@@ -284,6 +284,12 @@ fun CameraScreen(
     }
 
     val pendingCapture = state.pendingIntentCapture
+    val isReviewingCapture = pendingCapture != null
+    LaunchedEffect(isReviewingCapture) {
+        if (isReviewingCapture) {
+            engine.unbindPreview()
+        }
+    }
     if (pendingCapture != null) {
         CaptureReviewScreen(
             capture = pendingCapture,
@@ -462,6 +468,14 @@ fun CameraScreen(
                                                 }
                                             }
                                             .start()
+                                    }
+                                }
+                            },
+                            onRelease = { host ->
+                                if (host.childCount >= 2) {
+                                    val primaryPv = host.getChildAt(1) as? PreviewView
+                                    if (primaryPv != null) {
+                                        engine.detachPreviewIfCurrent(primaryPv)
                                     }
                                 }
                             },
